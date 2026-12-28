@@ -70,3 +70,15 @@ Worker 秒回確認＋追問門的種類/狀況/公司或門市名稱/地點/聯
 補照片每案推老闆提醒一次；完全沒案件先留著照片並引導描述狀況，開案自動附上；
 重送去重仍回確認，群組圖片維持非 @ 丟棄。Flex 被拒退純文字。示範店家電話預設
 04-2291-1234（僅示範），`POST /fixflow/shop {phone}` 可覆蓋。
+
+防漏接（2026-12-28）：案件索引 `fixflow:case:<leadId>` 存完整狀態（TTL 30 天，
+待處理→已聯絡→已完成，老闆卡兩顆 postback 按鈕更新並進佇列同步 Sheet）。
+Worker cron 每 5 分鐘（wrangler.toml `[triggers]`）純腳本掃索引、不喚醒 AI：
+資料齊全 30 分鐘未點「已聯絡」推「⏰ 還沒聯絡」老闆卡（緊急案建案 10 分鐘），
+每案最多 2 次（第二次隔 2 小時），已聯絡/已完成/已關閉不提醒；
+早上 9 點（Asia/Taipei）推「📋 今天有 N 件未處理」彙總，無未處理不推、每日去重。
+推播額度上限：每案新案 1＋齊全 1＋提醒 2＝4 則，每日彙總最多 1 則/日。
+手動驗證 `POST /fixflow/remind-check {offsetMinutes, forceDaily, dryRun}`（Bearer），
+client 指令 `remind-check [offsetMinutes] [force-daily|dry-run]`；
+`POST /fixflow/case {case}`（Bearer）補登舊案件索引。
+OA 回應設定維持：聊天關、Webhook 開、自動回應關、歡迎訊息關（手動聊天模式會擋機器人回覆）。

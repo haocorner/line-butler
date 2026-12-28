@@ -13,3 +13,7 @@ workers_dev = true
 
 [[kv_namespaces]]
 binding = "QUEUE"
+
+# FixFlow 逾時提醒＋每日彙總：每 5 分鐘掃案件索引（UTC 排程，程式內換算台北時間）
+[triggers]
+crons = ["*/5 * * * *"]

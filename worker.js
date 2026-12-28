@@ -266,6 +266,62 @@ export const FIXFLOW_DEFAULT_SHOP_PHONE = "04-2291-1234";
 // 客戶案件卡絕不放此連結（表內有所有客戶個資）。
 export const FIXFLOW_SHEET_URL_KEY = "fixflow:sheetUrl";
 
+// 未聯絡逾時提醒＋每日未處理彙總（2026-12-28 使用者選定，目的：系統接完
+// 老闆不能不知道）。案件索引 fixflow:case:<leadId> 存完整狀態（TTL 30 天，
+// 跨背景同步不靠佇列）；Worker cron 每 5 分鐘掃索引（腳本先擋、不喚醒 AI）：
+// 資料齊全 30 分鐘未點「已聯絡」推提醒卡（緊急案建案 10 分鐘），每案最多
+// 2 次（第二次隔 2 小時）；早上 9 點（Asia/Taipei）推未處理彙總，無則不推。
+// 推播額度：每案上限 新案1＋齊全1＋提醒2＝4 則，每日彙總最多 1 則/日。
+export const FIXFLOW_CASE_TTL_SECONDS = 30 * 24 * 60 * 60;
+export const FIXFLOW_REMIND_AFTER_MS = 30 * 60 * 1000;
+export const FIXFLOW_REMIND_EMERGENCY_MS = 10 * 60 * 1000;
+export const FIXFLOW_REMIND_SECOND_GAP_MS = 2 * 60 * 60 * 1000;
+export const FIXFLOW_REMIND_MAX = 2;
+
+export function taipeiParts(ts) {
+  const d = new Date((ts || Date.now()) + 8 * 60 * 60 * 1000);
+  return { hour: d.getUTCHours(), minute: d.getUTCMinutes(), stamp: taipeiDateStamp(ts) };
+}
+
+// 逾時判斷（純函數供測試）：只有待處理、且（緊急已建案或資料已齊全）才提醒
+export function fixflowReminderDue(caseInfo, now) {
+  if (!caseInfo || caseInfo.status !== "待處理") return false;
+  const count = caseInfo.remindCount || 0;
+  if (count >= FIXFLOW_REMIND_MAX) return false;
+  if ((caseInfo.remindFailures || 0) >= 3) return false; // 投遞一直失敗不無限重試燒額度
+  const base = caseInfo.emergency
+    ? (caseInfo.createdAt || caseInfo.completeAt || 0)
+    : (caseInfo.completeAt || 0);
+  if (!base) return false;
+  if (count === 0) {
+    const after = caseInfo.emergency ? FIXFLOW_REMIND_EMERGENCY_MS : FIXFLOW_REMIND_AFTER_MS;
+    return now - base >= after;
+  }
+  return now - (caseInfo.lastRemindAt || base) >= FIXFLOW_REMIND_SECOND_GAP_MS;
+}
+
+export function fixflowUnhandled(cases) {
+  return cases
+    .filter((c) => c && c.leadId && c.status === "待處理")
+    .sort((a, b) => (a.createdAt || 0) - (b.createdAt || 0));
+}
+
+export function fixflowDailySummaryText(unhandled, sheetUrl = "") {
+  const lines = [`📋【FixFlow 每日彙總】今天有 ${unhandled.length} 件未處理：`];
+  for (const c of unhandled.slice(0, 10)) {
+    const info = c.info || {};
+    const bits = [c.leadId, info.company, [info.doorType, info.symptom].filter(Boolean).join(" "),
+      info.phone, c.emergency ? "🚨緊急" : "", (c.missing || []).length ? "（資料未齊）" : ""]
+      .filter(Boolean);
+    lines.push(`・${bits.join("｜")}`);
+  }
+  if (unhandled.length > 10) lines.push(`…還有 ${unhandled.length - 10} 件，開案件表看全部。`);
+  const sheet = validSheetUrl(sheetUrl);
+  if (sheet) lines.push(`案件表：${sheet}`);
+  lines.push("處理完記得點老闆卡「✅ 已聯絡」或「✔ 已完成」，就不會再提醒。");
+  return lines.join("\n");
+}
+
 export function validSheetUrl(url) {
   try {
     const u = new URL(String(url || ""));
@@ -417,8 +473,12 @@ export function fixflowOwnerCard({ leadId, isNew, category, urgency, emergency, 
   } else if (secondRow.length > 1) {
     footerButtons.push({ type: "box", layout: "horizontal", spacing: "sm", contents: secondRow });
   }
-  footerButtons.push({ type: "button", style: "secondary", height: "md",
-    action: { type: "postback", label: "✅ 已聯絡", data: `action=fixflow_contacted&id=${encodeURIComponent(leadId)}`, displayText: "✅ 已聯絡" } });
+  footerButtons.push({ type: "box", layout: "horizontal", spacing: "sm", contents: [
+    { type: "button", style: "secondary", height: "md", flex: 1,
+      action: { type: "postback", label: "✅ 已聯絡", data: `action=fixflow_contacted&id=${encodeURIComponent(leadId)}`, displayText: "✅ 已聯絡" } },
+    { type: "button", style: "secondary", height: "md", flex: 1,
+      action: { type: "postback", label: "✔ 已完成", data: `action=fixflow_done&id=${encodeURIComponent(leadId)}`, displayText: "✔ 已完成" } },
+  ] });
   return {
     type: "flex",
     altText: altTextOverride || fixflowOwnerText({ leadId, isNew, category, urgency, emergency, info, missing, text }),
@@ -612,6 +672,83 @@ export async function deliverFixflow(fetchImpl, env, { recordKey, record, replyT
   return { replyResult, ownerResult, fallbackResult, record: deliverFixflow.lastUpdated };
 }
 
+// ---------- FixFlow 逾時提醒＋每日彙總（cron 每 5 分鐘） ----------
+// 純腳本掃 KV 案件索引，不喚醒 AI。KV 成本：list 288/日（免費 1,000/日，
+// 加上 poller full 自我修復約 288/日仍在額度內），案件 get 只在有索引時。
+export async function handleScheduled(env, fetchImpl = fetch, now = Date.now(), opts = {}) {
+  const result = { checked: 0, reminded: [], dailySent: false, unhandled: 0, dryRun: Boolean(opts.dryRun) };
+  const [listed, ownerId, sheetUrl] = await Promise.all([
+    env.QUEUE.list({ prefix: "fixflow:case:" }).catch(() => ({ keys: [] })),
+    env.QUEUE.get(FIXFLOW_OWNER_KEY).catch(() => null),
+    env.QUEUE.get(FIXFLOW_SHEET_URL_KEY).catch(() => null),
+  ]);
+  const cases = [];
+  for (const { name } of listed.keys || []) {
+    if (!name.startsWith("fixflow:case:")) continue;
+    const raw = await env.QUEUE.get(name).catch(() => null);
+    if (!raw) continue;
+    try { cases.push(JSON.parse(raw)); } catch { /* 壞紀錄跳過 */ }
+  }
+  result.checked = cases.length;
+  const unhandled = fixflowUnhandled(cases);
+  result.unhandled = unhandled.length;
+  if (!ownerId) return result;
+
+  // 逾時提醒：每案最多 2 次，推老闆卡（撥號/案件表/已聯絡/已完成都在卡上）
+  for (const caseInfo of cases) {
+    if (!fixflowReminderDue(caseInfo, now)) continue;
+    if (opts.dryRun) { result.reminded.push(caseInfo.leadId); continue; }
+    const info = caseInfo.info || {};
+    const nth = (caseInfo.remindCount || 0) + 1;
+    const altText = `⏰【FixFlow 還沒聯絡】案件 ${caseInfo.leadId} 已登記一段時間還沒聯絡（第 ${nth} 次提醒）`
+      + `${info.company ? `，${info.company}` : ""}${info.phone ? `，電話 ${info.phone}` : ""}。請盡快聯絡客戶，處理完點「✅ 已聯絡」。`;
+    const card = fixflowOwnerCard({
+      leadId: caseInfo.leadId, isNew: false, category: caseInfo.category || "自動門維修",
+      urgency: caseInfo.urgency || "medium", emergency: Boolean(caseInfo.emergency),
+      info, missing: caseInfo.missing || [], text: altText,
+      photoCount: caseInfo.photoCount || 0, sheetUrl: sheetUrl || "",
+      titleOverride: `⏰ 還沒聯絡（第 ${nth} 次提醒）`, altTextOverride: altText,
+    });
+    const pushResult = await sendPushMessagesDetailed(fetchImpl, env, ownerId, [card], altText);
+    const updated = pushResult.ok
+      ? { ...caseInfo, remindCount: nth, lastRemindAt: now, remindFailures: 0 }
+      : { ...caseInfo, remindFailures: (caseInfo.remindFailures || 0) + 1 };
+    await env.QUEUE.put(`fixflow:case:${caseInfo.leadId}`, JSON.stringify(updated), {
+      expirationTtl: FIXFLOW_CASE_TTL_SECONDS,
+    }).catch(() => {});
+    if (pushResult.ok) result.reminded.push(caseInfo.leadId);
+    await appendDiag(env, {
+      ts: new Date(now).toISOString(), leadId: caseInfo.leadId, remind: nth,
+      ownerPush: { ok: pushResult.ok, status: pushResult.status, error: pushResult.error, attempts: pushResult.attempts },
+    });
+  }
+
+  // 每日彙總：台北 9:00–9:59 視窗內推一次（cron 漏跑一輪還補得到），
+  // fixflow:daily:<日期> 去重；無未處理不推（但記已檢查，不重複掃推）。
+  const tp = taipeiParts(now);
+  const inWindow = tp.hour === 9;
+  if ((inWindow || opts.forceDaily) && !opts.dryRun) {
+    const dailyKey = `fixflow:daily:${tp.stamp}`;
+    const already = opts.forceDaily ? null : await env.QUEUE.get(dailyKey).catch(() => null);
+    if (!already) {
+      await env.QUEUE.put(dailyKey, String(now), { expirationTtl: 2 * QUEUE_TTL_SECONDS }).catch(() => {});
+      if (unhandled.length > 0) {
+        const text = fixflowDailySummaryText(unhandled, sheetUrl || "");
+        const pushResult = await sendPushDetailed(fetchImpl, env, ownerId, text);
+        result.dailySent = pushResult.ok;
+        if (!pushResult.ok) await env.QUEUE.delete(dailyKey).catch(() => {}); // 失敗刪去重，視窗內下一輪重試
+        await appendDiag(env, {
+          ts: new Date(now).toISOString(), dailySummary: unhandled.length,
+          ownerPush: { ok: pushResult.ok, status: pushResult.status, error: pushResult.error, attempts: pushResult.attempts },
+        });
+      }
+    }
+  } else if (opts.dryRun && (inWindow || opts.forceDaily)) {
+    result.dailyWouldSend = unhandled.length > 0;
+  }
+  return result;
+}
+
 // ---------- 關鍵字即時回覆層 ----------
 // 精確關鍵字用 replyToken 秒回固定內容：不進 KV 佇列、不耗推播額度。
 // 其餘訊息照舊進佇列由 AI 處理。群組仍須 @ 自己才會到這裡（shouldAccept 先過濾）。
@@ -704,7 +841,7 @@ export function parsePostback(data) {
   if (typeof data !== "string") return null;
   const params = new URLSearchParams(data);
   const action = params.get("action");
-  if (!["done", "snooze", "fixflow_contacted", "fixflow_photo"].includes(action)) return null;
+  if (!["done", "snooze", "fixflow_contacted", "fixflow_done", "fixflow_photo"].includes(action)) return null;
   return { action, id: (params.get("id") || "").slice(0, 64) };
 }
 
@@ -797,7 +934,7 @@ export async function handleRequest(request, env, fetchImpl = fetch, ctx = null)
   const path = url.pathname;
 
   if (path === "/health" && request.method === "GET") {
-    return jsonResponse({ ok: true, fixflow: "demo-autodoor-sheet-2026-12-28" });
+    return jsonResponse({ ok: true, fixflow: "demo-autodoor-remind-2026-12-28" });
   }
 
   // FixFlow 老闆通知對象：存 KV，不寫死在公開 repo；示範期設使用者本人
@@ -840,6 +977,39 @@ export async function handleRequest(request, env, fetchImpl = fetch, ctx = null)
     return jsonResponse({ ok: true, diag: Array.isArray(list) ? list : [] });
   }
 
+  // FixFlow 逾時提醒/每日彙總手動觸發（Bearer）：cron 每 5 分鐘自動跑，
+  // 這支給 agent 驗證用——offsetMinutes 把「現在」往後推（不用乾等 30 分鐘），
+  // forceDaily 立即推彙總（略過去重，慎用會多推一則），dryRun 只回報不推。
+  if (path === "/fixflow/remind-check" && request.method === "POST") {
+    if (!isAuthorized(request, env)) return jsonResponse({ error: "unauthorized" }, 401);
+    let body = {};
+    try { body = await request.json(); } catch { body = {}; }
+    const now = Date.now() + (Number(body.offsetMinutes) || 0) * 60 * 1000;
+    const result = await handleScheduled(env, fetchImpl, now, {
+      forceDaily: Boolean(body.forceDaily), dryRun: Boolean(body.dryRun),
+    });
+    return jsonResponse({ ok: true, ...result });
+  }
+
+  // FixFlow 案件索引補登/更新（Bearer）：舊案件索引欄位不全時由 agent 補齊
+  // （狀態/資訊/completeAt），讓逾時提醒與每日彙總掃得到；不覆蓋提醒計數。
+  if (path === "/fixflow/case" && request.method === "POST") {
+    if (!isAuthorized(request, env)) return jsonResponse({ error: "unauthorized" }, 401);
+    let body;
+    try { body = await request.json(); } catch { return jsonResponse({ error: "invalid json" }, 400); }
+    if (!body.case || !body.case.leadId) return jsonResponse({ error: "case.leadId is required" }, 400);
+    const key = `fixflow:case:${body.case.leadId}`;
+    let existing = null;
+    try { existing = JSON.parse((await env.QUEUE.get(key)) || "null"); } catch { existing = null; }
+    const merged = {
+      ...(existing || {}), ...body.case,
+      remindCount: (existing && existing.remindCount) || body.case.remindCount || 0,
+      lastRemindAt: (existing && existing.lastRemindAt) || body.case.lastRemindAt || null,
+    };
+    await env.QUEUE.put(key, JSON.stringify(merged), { expirationTtl: FIXFLOW_CASE_TTL_SECONDS });
+    return jsonResponse({ ok: true, leadId: merged.leadId, status: merged.status || null });
+  }
+
   // FixFlow 結案：agent 處理完且資料齊全後關閉未結案件，下一筆維修開新案。
   // 結案不刪案件記憶：搬到 fixflow:last:<userId>，之後客戶補傳照片仍能
   // 附到最近案件並秒回確認（2026-12-28 FF-004 已聯絡後傳照片無回覆教訓）。
@@ -852,11 +1022,19 @@ export async function handleRequest(request, env, fetchImpl = fetch, ctx = null)
     let open = null;
     try { open = JSON.parse((await env.QUEUE.get(openKey)) || "null"); } catch { open = null; }
     if (open && open.leadId) {
+      const closedStatus = open.status === "已聯絡" || open.status === "已完成" ? open.status : "已關閉";
       await env.QUEUE.put(`fixflow:last:${body.userId}`, JSON.stringify({
-        ...open,
-        status: open.status === "已聯絡" ? "已聯絡" : "已關閉",
-        closedAt: Date.now(),
+        ...open, status: closedStatus, closedAt: Date.now(),
       }), { expirationTtl: QUEUE_TTL_SECONDS });
+      // 案件索引同步結案：已關閉不再逾時提醒、不進每日彙總
+      try {
+        const caseInfo = JSON.parse((await env.QUEUE.get(`fixflow:case:${open.leadId}`)) || "null");
+        if (caseInfo) {
+          await env.QUEUE.put(`fixflow:case:${open.leadId}`, JSON.stringify({
+            ...caseInfo, status: closedStatus, closedAt: Date.now(),
+          }), { expirationTtl: FIXFLOW_CASE_TTL_SECONDS });
+        }
+      } catch { /* 索引更新失敗不擋結案 */ }
     }
     await env.QUEUE.delete(openKey);
     return jsonResponse({ ok: true });
@@ -944,25 +1122,28 @@ export async function handleRequest(request, env, fetchImpl = fetch, ctx = null)
           accepted++;
           continue;
         }
-        if (parsed.action === "fixflow_contacted") {
-          // 老闆點「已聯絡」：更新案件狀態＋進佇列讓背景 Sheet 同步
+        if (parsed.action === "fixflow_contacted" || parsed.action === "fixflow_done") {
+          // 老闆點「已聯絡」/「已完成」：更新案件狀態＋進佇列讓背景 Sheet 同步；
+          // 兩種狀態都不再逾時提醒、不進每日彙總
           const leadId = parsed.id;
+          const newStatus = parsed.action === "fixflow_done" ? "已完成" : "已聯絡";
           let customerUserId = null;
           try {
             const caseRaw = await env.QUEUE.get(`fixflow:case:${leadId}`);
             const caseInfo = JSON.parse(caseRaw || "null");
             if (caseInfo) {
               customerUserId = caseInfo.customerUserId || null;
-              caseInfo.status = "已聯絡";
-              caseInfo.contactedAt = event.timestamp || Date.now();
+              caseInfo.status = newStatus;
+              if (newStatus === "已完成") caseInfo.doneAt = event.timestamp || Date.now();
+              else caseInfo.contactedAt = event.timestamp || Date.now();
               await env.QUEUE.put(`fixflow:case:${leadId}`, JSON.stringify(caseInfo), {
-                expirationTtl: QUEUE_TTL_SECONDS,
+                expirationTtl: FIXFLOW_CASE_TTL_SECONDS,
               });
               if (customerUserId) {
                 const openRaw = await env.QUEUE.get(`fixflow:open:${customerUserId}`);
                 const open = JSON.parse(openRaw || "null");
                 if (open && open.leadId === leadId) {
-                  open.status = "已聯絡";
+                  open.status = newStatus;
                   await Promise.all([
                     env.QUEUE.put(`fixflow:open:${customerUserId}`, JSON.stringify(open), {
                       expirationTtl: QUEUE_TTL_SECONDS,
@@ -974,25 +1155,25 @@ export async function handleRequest(request, env, fetchImpl = fetch, ctx = null)
                   ]);
                 } else {
                   await env.QUEUE.put(`fixflow:last:${customerUserId}`, JSON.stringify({
-                    ...caseInfo, status: "已聯絡",
+                    ...caseInfo, status: newStatus,
                   }), { expirationTtl: QUEUE_TTL_SECONDS });
                 }
               }
             }
           } catch { /* 狀態更新失敗仍進佇列讓 agent 補 */ }
-          const key = `${event.timestamp || Date.now()}-pb-fixflow-contacted-${leadId || "noid"}`;
+          const key = `${event.timestamp || Date.now()}-pb-fixflow-${newStatus === "已完成" ? "done" : "contacted"}-${leadId || "noid"}`;
           await env.QUEUE.put(key, JSON.stringify({
             type: "fixflow_status",
-            text: `【FixFlow 已聯絡 ${leadId}】老闆已點「已聯絡」，請更新 Sheet 案件狀態為已聯絡。`,
+            text: `【FixFlow ${newStatus} ${leadId}】老闆已點「${newStatus}」，請更新 Sheet 案件狀態為${newStatus}。`,
             userId: pbSource.userId || null,
             sourceType: pbSource.type || null,
             replyToken: event.replyToken || null,
             timestamp: event.timestamp || null,
             messageId: null,
-            fixflow: { leadId, status: "已聯絡", customerUserId },
+            fixflow: { leadId, status: newStatus, customerUserId },
           }), { expirationTtl: QUEUE_TTL_SECONDS });
           accepted++;
-          await sendReply(fetchImpl, env, event.replyToken, `✅ 已標記案件 ${leadId}「已聯絡」，案件表會同步更新。`);
+          await sendReply(fetchImpl, env, event.replyToken, `${newStatus === "已完成" ? "✔" : "✅"} 已標記案件 ${leadId}「${newStatus}」，案件表會同步更新，不會再提醒。`);
           await markPending(env);
           continue;
         }
@@ -1098,7 +1279,7 @@ export async function handleRequest(request, env, fetchImpl = fetch, ctx = null)
         // 老闆通知額度原則：案件還在進行中補照片只走背景同步（老闆已收過
         // 新案/齊全通知）；已聯絡/已關閉後補照片代表客戶有新資訊，推一則
         // 提醒，每案只推第一次，之後照片只同步 Sheet，避免連傳洗版扣額度。
-        const settled = target.status === "已聯絡" || target.status === "已關閉" || !open;
+        const settled = target.status === "已聯絡" || target.status === "已完成" || target.status === "已關閉" || !open;
         const shouldNotifyOwner = settled && !target.photoOwnerNotified && Boolean(ownerId);
         const replyText = `📷 照片收到了，已附到案件 ${target.leadId}（第 ${photos.length} 張），師傅會先看照片判斷。`
           + (missing.length ? `還缺：${missing.join("、")}，直接回我就行。` : "資料齊了，店家確認後會跟你聯絡。");
@@ -1129,11 +1310,22 @@ export async function handleRequest(request, env, fetchImpl = fetch, ctx = null)
             ? env.QUEUE.put(openKey, JSON.stringify(updated), { expirationTtl: QUEUE_TTL_SECONDS }).catch(() => {})
             : Promise.resolve(),
           env.QUEUE.put(lastKey, JSON.stringify(updated), { expirationTtl: QUEUE_TTL_SECONDS }).catch(() => {}),
-          env.QUEUE.put(`fixflow:case:${target.leadId}`, JSON.stringify({
-            leadId: target.leadId, customerUserId: imgUserId,
-            status: target.status || "待處理", createdAt: target.createdAt || null,
-            photoCount: photos.length,
-          }), { expirationTtl: QUEUE_TTL_SECONDS }).catch(() => {}),
+          // 案件索引合併更新：保留提醒計數/completeAt，只更新照片張數與狀態
+          (async () => {
+            let existing = null;
+            try { existing = JSON.parse((await env.QUEUE.get(`fixflow:case:${target.leadId}`)) || "null"); } catch { existing = null; }
+            await env.QUEUE.put(`fixflow:case:${target.leadId}`, JSON.stringify({
+              ...(existing || {}),
+              leadId: target.leadId, customerUserId: imgUserId,
+              status: target.status || (existing && existing.status) || "待處理",
+              createdAt: target.createdAt || (existing && existing.createdAt) || null,
+              info: target.info || (existing && existing.info) || {},
+              category: target.category || (existing && existing.category) || "自動門維修",
+              urgency: target.urgency || (existing && existing.urgency) || "medium",
+              emergency: Boolean(target.emergency || (existing && existing.emergency)),
+              missing, photoCount: photos.length,
+            }), { expirationTtl: FIXFLOW_CASE_TTL_SECONDS });
+          })().catch(() => {}),
           seenKey ? env.QUEUE.put(seenKey, "1", { expirationTtl: QUEUE_TTL_SECONDS }).catch(() => {}) : Promise.resolve(),
           appendDiag(env, {
             ts: new Date().toISOString(), leadId: target.leadId, isNew: false, photo: true,
@@ -1240,10 +1432,15 @@ export async function handleRequest(request, env, fetchImpl = fetch, ctx = null)
           accepted++;
           await markPending(env);
           // 案件狀態先落地再投遞：投遞卡住/被取消也不影響併案與背景同步
+          // 資料齊全時間：逾時提醒起算點（齊全後 30 分鐘未聯絡才提醒）；
+          // 已齊全過就不重置，避免補一句話把提醒往後延
+          const completeAt = missing.length === 0
+            ? ((open && open.completeAt) || event.timestamp || Date.now())
+            : ((open && open.completeAt) || null);
           const openState = {
             leadId, createdAt, info: mergedInfo, messages: allMessages, photos,
             category: cls.category, urgency: cls.urgency, emergency: cls.emergency,
-            status: record.fixflow.status,
+            status: record.fixflow.status, completeAt,
             photoOwnerNotified: isNew ? false : Boolean(open.photoOwnerNotified),
           };
           await Promise.all([
@@ -1252,9 +1449,21 @@ export async function handleRequest(request, env, fetchImpl = fetch, ctx = null)
             isNew && pendingPhotos.length
               ? env.QUEUE.delete(pendingPhotosKey).catch(() => {})
               : Promise.resolve(),
-            env.QUEUE.put(`fixflow:case:${leadId}`, JSON.stringify({
-              leadId, customerUserId: src.userId, status: record.fixflow.status, createdAt,
-            }), { expirationTtl: QUEUE_TTL_SECONDS }).catch(() => {}),
+            // 案件索引完整寫入（逾時提醒/每日彙總掃這份，TTL 30 天）；
+            // 合併保留提醒計數與已聯絡/已完成狀態，不被補充訊息洗掉
+            (async () => {
+              let existing = null;
+              try { existing = JSON.parse((await env.QUEUE.get(`fixflow:case:${leadId}`)) || "null"); } catch { existing = null; }
+              const keepStatus = existing && (existing.status === "已聯絡" || existing.status === "已完成")
+                ? existing.status : record.fixflow.status;
+              await env.QUEUE.put(`fixflow:case:${leadId}`, JSON.stringify({
+                ...(existing || {}),
+                leadId, customerUserId: src.userId, status: keepStatus, createdAt,
+                info: mergedInfo, category: cls.category, urgency: cls.urgency,
+                emergency: cls.emergency, missing, photoCount: photos.length,
+                completeAt: completeAt || (existing && existing.completeAt) || null,
+              }), { expirationTtl: FIXFLOW_CASE_TTL_SECONDS });
+            })().catch(() => {}),
             seenKey ? env.QUEUE.put(seenKey, "1", { expirationTtl: QUEUE_TTL_SECONDS }).catch(() => {}) : Promise.resolve(),
           ]);
           // 投遞走背景（waitUntil）：webhook 先回 200，LINE API 卡住
@@ -1388,5 +1597,9 @@ export async function handleRequest(request, env, fetchImpl = fetch, ctx = null)
 export default {
   fetch(request, env, ctx) {
     return handleRequest(request, env, fetch, ctx);
+  },
+  // cron 每 5 分鐘：FixFlow 逾時提醒＋每日 9 點未處理彙總（純腳本，不喚醒 AI）
+  scheduled(event, env, ctx) {
+    ctx.waitUntil(handleScheduled(env, fetch, Date.now()).catch(() => {}));
   },
 };

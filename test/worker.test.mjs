@@ -1,7 +1,7 @@
 import { test } from "node:test";
 import assert from "node:assert/strict";
 import { createHmac } from "node:crypto";
-import { verifySignature, shouldAccept, handleRequest } from "../worker.js";
+import { verifySignature, shouldAccept, handleRequest, handleScheduled, fixflowReminderDue, taipeiParts } from "../worker.js";
 
 const SECRET = "test-channel-secret";
 const QUEUE_TOKEN = "test-queue-token";
@@ -159,7 +159,7 @@ test("/push：需 Bearer，呼叫 LINE push API 並回傳結果", async () => {
 test("/health：免授權回 ok，不洩漏設定", async () => {
   const res = await handleRequest(new Request("https://w/health"), mockEnv(mockKV()));
   assert.equal(res.status, 200);
-  assert.deepEqual(await res.json(), { ok: true, fixflow: "demo-autodoor-sheet-2026-12-28" });
+  assert.deepEqual(await res.json(), { ok: true, fixflow: "demo-autodoor-remind-2026-12-28" });
 });
 
 test("/queue：沒訊息時不呼叫 KV list（省免費額度）；ack 不撤旗標、旗標夠舊才撤", async () => {
@@ -1019,9 +1019,9 @@ test("介面：老闆卡案件表按鈕兩排版面；沒設定不顯示；客�
   });
   const btns = flexButtons(card.contents);
   assert.deepEqual(btns.map((b) => b.action.label),
-    ["📞 一鍵撥號", "🧭 導航", "📋 案件表", "✅ 已聯絡"]);
+    ["📞 一鍵撥號", "🧭 導航", "📋 案件表", "✅ 已聯絡", "✔ 已完成"]);
   assert.equal(btns[2].action.uri, sheetUrl);
-  // 導航＋案件表同一排（horizontal box），撥號與已聯絡各全寬一排
+  // 導航＋案件表同一排、已聯絡＋已完成同一排，撥號全寬一排
   const footer = card.contents.footer.contents;
   assert.equal(footer.length, 3);
   assert.equal(footer[1].layout, "horizontal");
@@ -1033,7 +1033,7 @@ test("介面：老闆卡案件表按鈕兩排版面；沒設定不顯示；客�
     missing: ["聯絡電話"], text: "門卡住", sheetUrl,
   });
   assert.deepEqual(flexButtons(noPhone.contents).map((b) => b.action.label),
-    ["🧭 導航", "📋 案件表", "✅ 已聯絡"]);
+    ["🧭 導航", "📋 案件表", "✅ 已聯絡", "✔ 已完成"]);
   assert.equal(noPhone.contents.footer.contents.length, 2);
   // KV 沒設定/格式不對：不顯示案件表按鈕，不猜預設連結
   for (const bad of ["", "not-a-url", "http://example.com/sheet"]) {
@@ -1085,4 +1085,160 @@ test("案件表設定端點：授權＋https 驗證＋存 KV；老闆推播帶�
   // 客戶秒回卡不含案件表
   const replyMsg = JSON.parse(r.calls.find((c) => c.url.includes("/reply")).opts.body).messages[0];
   assert.ok(!JSON.stringify(replyMsg).includes("spreadsheets"));
+});
+
+// ---------- 逾時提醒＋每日彙總（2026-12-28） ----------
+const MIN = 60 * 1000;
+function seedCase(kv, overrides = {}) {
+  const now = 1798443600000; // 固定基準時間
+  const c = {
+    leadId: "FF-20261228-100", customerUserId: "U123", status: "待處理",
+    createdAt: now - 60 * MIN, completeAt: now - 31 * MIN,
+    category: "自動門維修", urgency: "high", emergency: false, missing: [],
+    info: { company: "泰山門市", area: "台中市北屯區", phone: "0912345678",
+      preferredTime: "明天下午", doorType: "自動門", symptom: "門卡住" },
+    photoCount: 0, remindCount: 0, ...overrides,
+  };
+  kv.store.set(`fixflow:case:${c.leadId}`, JSON.stringify(c));
+  return { c, now };
+}
+function pushRecorder() {
+  const calls = [];
+  const fetchImpl = async (url, opts) => { calls.push({ url, opts }); return new Response("{}", { status: 200 }); };
+  return { calls, fetchImpl };
+}
+
+test("逾時判斷：齊全30分觸發、未逾時不觸發、未齊全不提醒、已聯絡/已完成不提醒", () => {
+  const now = 1798443600000;
+  const base = { status: "待處理", emergency: false, createdAt: now - 90 * MIN, completeAt: now - 31 * MIN, remindCount: 0 };
+  assert.equal(fixflowReminderDue(base, now), true);
+  assert.equal(fixflowReminderDue({ ...base, completeAt: now - 29 * MIN }, now), false);
+  assert.equal(fixflowReminderDue({ ...base, completeAt: null }, now), false);
+  assert.equal(fixflowReminderDue({ ...base, status: "已聯絡" }, now), false);
+  assert.equal(fixflowReminderDue({ ...base, status: "已完成" }, now), false);
+  assert.equal(fixflowReminderDue({ ...base, status: "已關閉" }, now), false);
+});
+
+test("逾時判斷：緊急10分觸發、每案上限2次、第二次隔2小時", () => {
+  const now = 1798443600000;
+  const emg = { status: "待處理", emergency: true, createdAt: now - 11 * MIN, completeAt: null, remindCount: 0 };
+  assert.equal(fixflowReminderDue(emg, now), true);
+  assert.equal(fixflowReminderDue({ ...emg, createdAt: now - 9 * MIN }, now), false);
+  const once = { status: "待處理", emergency: false, createdAt: now - 300 * MIN, completeAt: now - 200 * MIN, remindCount: 1, lastRemindAt: now - 60 * MIN };
+  assert.equal(fixflowReminderDue(once, now), false); // 第二次要隔 2 小時
+  assert.equal(fixflowReminderDue({ ...once, lastRemindAt: now - 121 * MIN }, now), true);
+  assert.equal(fixflowReminderDue({ ...once, remindCount: 2, lastRemindAt: now - 500 * MIN }, now), false);
+});
+
+test("cron 提醒：逾時推老闆卡（含撥號/案件表/已聯絡/已完成）並記次數，不重複推", async () => {
+  const kv = mockKV();
+  kv.store.set("fixflow:owner", "U-owner");
+  kv.store.set("fixflow:sheetUrl", "https://docs.google.com/spreadsheets/d/TESTSHEET/edit");
+  const { now } = seedCase(kv);
+  const env = mockEnv(kv);
+  const { calls, fetchImpl } = pushRecorder();
+  const r1 = await handleScheduled(env, fetchImpl, now);
+  assert.deepEqual(r1.reminded, ["FF-20261228-100"]);
+  assert.equal(calls.length, 1);
+  const msg = JSON.parse(calls[0].opts.body).messages[0];
+  assert.equal(msg.type, "flex");
+  assert.ok(msg.altText.includes("還沒聯絡"));
+  const labels = flexButtons(msg.contents).map((b) => b.action.label);
+  for (const want of ["📞 一鍵撥號", "📋 案件表", "✅ 已聯絡", "✔ 已完成"]) assert.ok(labels.includes(want), want);
+  assert.equal(JSON.parse(kv.store.get("fixflow:case:FF-20261228-100")).remindCount, 1);
+  // 同一時間再跑不重推（第二次隔 2 小時）
+  const r2 = await handleScheduled(env, fetchImpl, now + 5 * MIN);
+  assert.deepEqual(r2.reminded, []);
+  assert.equal(calls.length, 1);
+  // 2 小時後第二次、之後上限停
+  const r3 = await handleScheduled(env, fetchImpl, now + 121 * MIN);
+  assert.deepEqual(r3.reminded, ["FF-20261228-100"]);
+  const r4 = await handleScheduled(env, fetchImpl, now + 600 * MIN);
+  assert.deepEqual(r4.reminded, []);
+  assert.equal(JSON.parse(kv.store.get("fixflow:case:FF-20261228-100")).remindCount, 2);
+});
+
+test("cron 提醒：已聯絡案件不推；dryRun 只回報不推不記次數", async () => {
+  const kv = mockKV();
+  kv.store.set("fixflow:owner", "U-owner");
+  const { now } = seedCase(kv, { status: "已聯絡" });
+  seedCase(kv, { leadId: "FF-20261228-101" });
+  const env = mockEnv(kv);
+  const { calls, fetchImpl } = pushRecorder();
+  const dry = await handleScheduled(env, fetchImpl, now, { dryRun: true });
+  assert.deepEqual(dry.reminded, ["FF-20261228-101"]);
+  assert.equal(calls.length, 0);
+  assert.equal(JSON.parse(kv.store.get("fixflow:case:FF-20261228-101")).remindCount, 0);
+  const real = await handleScheduled(env, fetchImpl, now);
+  assert.deepEqual(real.reminded, ["FF-20261228-101"]);
+  assert.equal(calls.length, 1);
+});
+
+test("每日彙總：台北9點推未處理清單、去重不重推、無未處理不推、非9點不推", async () => {
+  const kv = mockKV();
+  kv.store.set("fixflow:owner", "U-owner");
+  // 台北 2026-12-29 09:05 = UTC 01:05
+  const nineAmTaipei = Date.UTC(2026, 11, 29, 1, 5);
+  assert.equal(taipeiParts(nineAmTaipei).hour, 9);
+  seedCase(kv, { completeAt: nineAmTaipei - 10 * MIN, createdAt: nineAmTaipei - 20 * MIN });
+  seedCase(kv, { leadId: "FF-20261228-102", status: "已完成", completeAt: null });
+  const env = mockEnv(kv);
+  const { calls, fetchImpl } = pushRecorder();
+  const r = await handleScheduled(env, fetchImpl, nineAmTaipei);
+  assert.equal(r.dailySent, true);
+  assert.equal(r.unhandled, 1);
+  const text = JSON.parse(calls[calls.length - 1].opts.body).messages[0].text;
+  assert.ok(text.includes("今天有 1 件未處理") && text.includes("FF-20261228-100") && text.includes("泰山門市"));
+  // 同日再跑去重
+  const before = calls.length;
+  const r2 = await handleScheduled(env, fetchImpl, nineAmTaipei + 5 * MIN);
+  assert.equal(r2.dailySent, false);
+  assert.equal(calls.length, before);
+  // 無未處理不推
+  const kv2 = mockKV();
+  kv2.store.set("fixflow:owner", "U-owner");
+  seedCase(kv2, { status: "已聯絡" });
+  const rec2 = pushRecorder();
+  const r3 = await handleScheduled(mockEnv(kv2), rec2.fetchImpl, nineAmTaipei);
+  assert.equal(r3.dailySent, false);
+  assert.equal(rec2.calls.length, 0);
+  // 非 9 點（台北 15:00）不推彙總
+  const kv3 = mockKV();
+  kv3.store.set("fixflow:owner", "U-owner");
+  seedCase(kv3, { completeAt: null });
+  const rec3 = pushRecorder();
+  const r4 = await handleScheduled(mockEnv(kv3), rec3.fetchImpl, Date.UTC(2026, 11, 29, 7, 0));
+  assert.equal(r4.dailySent, false);
+});
+
+test("建案寫案件索引 completeAt；remind-check 端點授權＋offset 觸發提醒", async () => {
+  const kv = mockKV();
+  kv.store.set("fixflow:owner", "U-owner");
+  const env = mockEnv(kv);
+  const r = await postWebhook(env, [textEvent({
+    text: "泰山門市 自動門門卡住 台中市北屯區 0912-345-678 明天下午方便", id: "remind1",
+  })]);
+  assert.equal(r.res.status, 200);
+  const caseKey = [...kv.store.keys()].find((k) => k.startsWith("fixflow:case:"));
+  assert.ok(caseKey, "案件索引已寫入");
+  const caseInfo = JSON.parse(kv.store.get(caseKey));
+  assert.equal(caseInfo.status, "待處理");
+  assert.ok(caseInfo.completeAt > 0, "資料齊全有 completeAt");
+  assert.equal(caseInfo.info.company, "泰山門市");
+  // 未授權擋下
+  const noAuth = await handleRequest(new Request("https://worker.example/fixflow/remind-check", {
+    method: "POST", body: "{}",
+  }), env);
+  assert.equal(noAuth.status, 401);
+  // offset 31 分鐘模擬逾時（不用乾等）
+  const calls = [];
+  const fetchImpl = async (url, opts) => { calls.push({ url, opts }); return new Response("{}", { status: 200 }); };
+  const ok = await handleRequest(new Request("https://worker.example/fixflow/remind-check", {
+    method: "POST", headers: { Authorization: `Bearer ${QUEUE_TOKEN}` },
+    body: JSON.stringify({ offsetMinutes: 31 }),
+  }), env, fetchImpl);
+  const body = await ok.json();
+  assert.equal(body.ok, true);
+  assert.deepEqual(body.reminded, [caseInfo.leadId]);
+  assert.ok(calls.some((c) => JSON.parse(c.opts.body).to === "U-owner"));
 });
