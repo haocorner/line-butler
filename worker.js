@@ -87,9 +87,12 @@ export function toQueueRecord(event) {
 // 這些內部 key 不進 /queue 清單（isInternalKey 過濾），不影響原管家佇列。
 // 關鍵字不用太泛的單字「門」，避免一般訊息誤判。
 export const FIXFLOW_KEYWORDS = [
-  "自動門", "感應門", "電動門", "鐵捲門", "捲門", "車庫門", "門弓器", "地鉸鏈",
+  "自動門", "感應門", "電動門", "玻璃門", "門弓器", "地鉸鏈",
+  "LTN", "HOTRON", "感應器", "機組", "詢價", "估價", "保養",
   "遙控器沒反應", "感應不到", "門卡住", "門不開", "門不關", "門異音", "門馬達",
   "刷卡門禁", "門禁", "門感應", "門片", "裝門", "換門", "維修", "修理",
+  // 次要詞（目標店家以自動門為主，捲門類保留但不主打）
+  "鐵捲門", "捲門", "車庫門",
 ];
 export const FIXFLOW_EMERGENCY = {
   "夾到人": "先切掉門的電源、不要硬拉門片；有人受傷先打 119，並讓傷者離開門的作動範圍。",
@@ -114,7 +117,8 @@ export function classifyFixflow(text) {
     return { category: "緊急", urgency: "high", emergency: true, safety: FIXFLOW_EMERGENCY[emergencyKey] };
   }
   let category = "自動門維修";
-  if (/新裝|安裝|估價|報價|換新|新門|裝門|換門/.test(t)) category = "新裝估價";
+  if (/詢價|LTN|HOTRON|感應器|機組/.test(t) && !/新裝|安裝|換新|裝門|換門/.test(t)) category = "產品詢價";
+  else if (/新裝|安裝|估價|報價|換新|新門|裝門|換門/.test(t)) category = "新裝估價";
   else if (/保養|維護|定期檢查|上油/.test(t)) category = "保養維護";
   const urgency = /門不開|門不關|門卡住|感應不到|遙控器沒反應/.test(t) ? "high" : "medium";
   return { category, urgency, emergency: false, safety: "" };
@@ -130,22 +134,28 @@ export function extractFixflowInfo(text) {
     /((?:今天|明天|後天|下週[一二三四五六日天]|週[一二三四五六日天])\s*(?:早上|上午|中午|下午|晚上|傍晚)?\s*(?:\d{1,2}\s*點(?:半|\d{1,2}分)?)?|(?:早上|上午|中午|下午|晚上|傍晚)\s*(?:\d{1,2}\s*點(?:半|\d{1,2}分)?)?|\d{1,2}\s*點(?:半|\d{1,2}分)?)/,
   );
   const preferredTime = timeMatch ? timeMatch[1].replace(/\s+/g, "") : "";
-  const doorTypeMatch = t.match(/自動門|感應門|電動門|鐵捲門|車庫門|捲門/);
+  const doorTypeMatch = t.match(/自動門|感應門|電動門|玻璃門|鐵捲門|車庫門|捲門/);
   const symptomMatch = t.match(/感應不到|遙控器沒反應|門不開|門不關|門卡住|門異音|不開|不關|卡住|異音|沒反應/);
+  // B2B 情境：公司/門市名稱（「公司：○○」「○○門市/藥局/醫院」等）
+  const companyMatch =
+    t.match(/(?:公司|門市|店名|單位)(?:名稱)?[：:\s]+([^\s，。,、]{2,20})/) ||
+    t.match(/([\u4e00-\u9fffA-Za-z0-9]{2,12}(?:股份有限公司|有限公司|公司|門市|藥局|醫院|銀行|飯店|便利商店|超商|診所|大樓|商場))/);
   return {
     phone: phoneMatch ? phoneMatch[0].replace(/[-\s]/g, "") : "",
     area: areaMatch ? areaMatch[1].replace(/\s+/g, "") : "",
     preferredTime,
     doorType: doorTypeMatch ? doorTypeMatch[0] : "",
     symptom: symptomMatch ? symptomMatch[0] : "",
+    company: companyMatch ? companyMatch[1].replace(/\s+/g, "") : "",
   };
 }
 
 export function fixflowMissing(info) {
   const missing = [];
-  if (!info.doorType) missing.push("門的種類（自動門/鐵捲門/車庫門）");
+  if (!info.doorType) missing.push("門的種類（自動門/玻璃門/鐵捲門）");
   if (!info.symptom) missing.push("門的狀況（不開/不關/卡住/異音）");
-  if (!info.area) missing.push("所在區域");
+  if (!info.company) missing.push("公司或門市名稱");
+  if (!info.area) missing.push("地點（所在區域）");
   if (!info.phone) missing.push("聯絡電話");
   if (!info.preferredTime) missing.push("方便聯絡的時間");
   return missing;
@@ -155,7 +165,7 @@ export function fixflowMissing(info) {
 export function isSupplementText(text, info) {
   const t = String(text || "").trim();
   if (/提醒|查清單|取消|功能|說明|額度/.test(t)) return false;
-  if (info.phone || info.area || info.doorType || info.symptom) return true;
+  if (info.phone || info.area || info.doorType || info.symptom || info.company) return true;
   if (info.preferredTime) return true;
   return t.length > 0 && t.length <= 20;
 }
@@ -429,6 +439,7 @@ export async function handleRequest(request, env, fetchImpl = fetch) {
               preferredTime: info.preferredTime || open.info?.preferredTime || "",
               doorType: info.doorType || open.info?.doorType || "",
               symptom: info.symptom || open.info?.symptom || "",
+              company: info.company || open.info?.company || "",
             };
             allMessages = [...(open.messages || []), text];
             createdAt = open.createdAt || event.timestamp || Date.now();
@@ -447,7 +458,8 @@ export async function handleRequest(request, env, fetchImpl = fetch) {
               leadId, isNew, category: cls.category, urgency: cls.urgency,
               emergency: cls.emergency, area: mergedInfo.area, phone: mergedInfo.phone,
               preferredTime: mergedInfo.preferredTime, doorType: mergedInfo.doorType,
-              symptom: mergedInfo.symptom, missing, allMessages, createdAt,
+              symptom: mergedInfo.symptom, company: mergedInfo.company,
+              missing, allMessages, createdAt,
             },
           };
           await env.QUEUE.put(queueKey(event), JSON.stringify(record), {

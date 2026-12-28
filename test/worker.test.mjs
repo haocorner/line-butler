@@ -302,6 +302,9 @@ test("FixFlow 路由：自動門關鍵字命中、舊冷氣與一般訊息不命
   assert.equal(classifyFixflow("自動門感應不到").urgency, "high");
   assert.equal(classifyFixflow("想新裝自動門估價").category, "新裝估價");
   assert.equal(classifyFixflow("自動門定期保養").category, "保養維護");
+  assert.equal(classifyFixflow("LTN 機組詢價").category, "產品詢價");
+  assert.equal(classifyFixflow("HOTRON 感應器多少錢").category, "產品詢價");
+  assert.equal(isFixflowText("想詢價玻璃門"), true);
   assert.equal(classifyFixflow("自動門夾到人").emergency, true);
   const info = extractFixflowInfo("台中市西屯區，電話0912-345-678，明天下午3點方便");
   assert.equal(info.phone, "0912345678");
@@ -317,14 +320,15 @@ test("FixFlow 新案件：秒回追問缺資訊、建案進佇列、案件編號
   assert.equal(body.accepted, 1);
   const reply = JSON.parse(calls[0].opts.body).messages[0].text;
   assert.match(reply, /FF-\d{8}-001/);
-  assert.match(reply, /所在區域/);
+  assert.match(reply, /公司或門市名稱/);
+  assert.match(reply, /地點/);
   assert.match(reply, /聯絡電話/);
   assert.match(reply, /不亂報/);
   const [rec] = queueRecords(kv);
   assert.equal(rec.type, "fixflow");
   assert.equal(rec.fixflow.isNew, true);
   assert.equal(rec.fixflow.category, "自動門維修");
-  assert.deepEqual(rec.fixflow.missing, ["所在區域", "聯絡電話", "方便聯絡的時間"]);
+  assert.deepEqual(rec.fixflow.missing, ["公司或門市名稱", "地點（所在區域）", "聯絡電話", "方便聯絡的時間"]);
   assert.equal(rec.fixflow.doorType, "自動門");
   assert.match(rec.fixflow.symptom, /感應不到|門不開/);
 });
@@ -334,7 +338,7 @@ test("FixFlow 補充併案：補區域電話時間併同一案不重複建案；
   const env = mockEnv(kv);
   await postWebhook(env, [textEvent({ text: "自動門門卡住", id: "ff2a" })]);
   const r2 = await postWebhook(env, [
-    textEvent({ text: "台中市西屯區 0912345678 明天下午方便", id: "ff2b" }),
+    textEvent({ text: "泰山門市 台中市西屯區 0912345678 明天下午方便", id: "ff2b" }),
   ]);
   const reply2 = JSON.parse(r2.calls[0].opts.body).messages[0].text;
   assert.match(reply2, /併入案件 FF-\d{8}-001/);
