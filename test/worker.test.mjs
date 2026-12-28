@@ -160,7 +160,7 @@ test("/push：需 Bearer，呼叫 LINE push API 並回傳結果", async () => {
 test("/health：免授權回 ok，不洩漏設定", async () => {
   const res = await handleRequest(new Request("https://w/health"), mockEnv(mockKV()));
   assert.equal(res.status, 200);
-  assert.deepEqual(await res.json(), { ok: true, fixflow: "demo-autodoor-purge-2026-12-28" });
+  assert.deepEqual(await res.json(), { ok: true, fixflow: "demo-autodoor-menu2-2026-12-28" });
 });
 
 test("/queue：沒訊息時不呼叫 KV list（省免費額度）；ack 不撤旗標、旗標夠舊才撤", async () => {
@@ -306,7 +306,9 @@ test("FixFlow 路由：自動門關鍵字命中、舊冷氣與一般訊息不命
   assert.equal(isFixflowText("出門買東西"), false);
   assert.equal(classifyFixflow("自動門感應不到").category, "自動門維修");
   assert.equal(classifyFixflow("自動門感應不到").urgency, "high");
-  assert.equal(classifyFixflow("想新裝自動門估價").category, "新裝估價");
+  assert.equal(classifyFixflow("想新裝自動門估價").category, "新機安裝");
+  assert.equal(classifyFixflow("想新機安裝自動門，請估價").category, "新機安裝");
+  assert.equal(classifyFixflow("自動門估價").category, "新機安裝");
   assert.equal(classifyFixflow("自動門定期保養").category, "保養維護");
   assert.equal(classifyFixflow("LTN 機組詢價").category, "產品詢價");
   assert.equal(classifyFixflow("HOTRON 感應器多少錢").category, "產品詢價");
@@ -1245,31 +1247,51 @@ test("建案寫案件索引 completeAt；remind-check 端點授權＋offset 觸�
   assert.ok(calls.some((c) => JSON.parse(c.opts.body).to === "U-owner"));
 });
 
-test("圖文選單：六格動作正確（公司介紹連官網）、保養關鍵字仍建案、bounds 不重疊", async () => {
-  const { fixflowRichMenu, classifyFixflow, isFixflowText } = await import("../worker.js");
+test("圖文選單：六格動作正確（新機安裝合併詢價估價、簡易排除、公司介紹連產品頁）、關鍵字仍建案、bounds 不重疊", async () => {
+  const { fixflowRichMenu, classifyFixflow, isFixflowText, fixflowMissing,
+    fixflowTroubleshootCard, isTroubleshootText, parsePostback } = await import("../worker.js");
   const menu = fixflowRichMenu("04-2291-1234");
   assert.deepEqual(menu.size, { width: 2500, height: 1686 });
   assert.equal(menu.areas.length, 6);
   assert.deepEqual(menu.areas.map((a) => a.action.label),
-    ["維修", "估價", "公司介紹", "詢價", "緊急", "聯絡"]);
-  const expect = [[0, "自動門維修"], [1, "新裝估價"], [3, "產品詢價"], [4, "緊急"]];
+    ["維修", "新機安裝", "公司介紹", "簡易排除", "緊急", "聯絡"]);
+  const expect = [[0, "自動門維修"], [1, "新機安裝"], [4, "緊急"]];
   for (const [i, category] of expect) {
     assert.equal(menu.areas[i].action.type, "message");
     assert.ok(isFixflowText(menu.areas[i].action.text), menu.areas[i].action.text);
     assert.equal(classifyFixflow(menu.areas[i].action.text).category, category);
   }
   assert.equal(classifyFixflow(menu.areas[4].action.text).emergency, true);
-  // 公司介紹：URI 開官網，預設示範連結、可換設定
+  // 公司介紹：URI 開官網產品介紹頁，預設示範連結、可換設定
   assert.deepEqual(menu.areas[2].action,
-    { type: "uri", label: "公司介紹", uri: "https://auto-door.com.tw" });
+    { type: "uri", label: "公司介紹", uri: "https://m.auto-door.com.tw/shop.php" });
   assert.equal(fixflowRichMenu("04-2291-1234", "https://example.com/about").areas[2].action.uri,
     "https://example.com/about");
   assert.equal(fixflowRichMenu("04-2291-1234", "http://insecure.example").areas[2].action.uri,
-    "https://auto-door.com.tw");
-  // 保養不在選單格，關鍵字與情境按鈕文字仍開保養維護案件
+    "https://m.auto-door.com.tw/shop.php");
+  // 簡易排除：postback 回基礎判斷卡，不建案；卡片含五種狀況＋安全提醒＋登記維修鈕
+  assert.deepEqual(menu.areas[3].action,
+    { type: "postback", label: "簡易排除", data: "action=fixflow_troubleshoot", displayText: "簡易排除" });
+  assert.deepEqual(parsePostback("action=fixflow_troubleshoot"),
+    { action: "fixflow_troubleshoot", id: "" });
+  assert.ok(isTroubleshootText("簡易排除"));
+  assert.ok(isTroubleshootText("自動門簡易排除"));
+  assert.equal(isTroubleshootText("自動門門不開"), false);
+  const tsCard = fixflowTroubleshootCard("04-2291-1234");
+  const tsJson = JSON.stringify(tsCard);
+  for (const kw of ["感應不到人", "門卡住", "門一直不關", "遙控器沒反應", "停電時", "119", "還是不行，登記維修"]) {
+    assert.ok(tsJson.includes(kw), kw);
+  }
+  assert.ok(tsCard.altText.length <= 400);
+  // 新機安裝追問需求與聯絡資料，不問故障狀況
+  const installMissing = fixflowMissing({ doorType: "自動門" }, "新機安裝");
+  assert.ok(!installMissing.join("、").includes("門的狀況"));
+  assert.ok(installMissing.join("、").includes("公司或門市名稱"));
+  // 保養/詢價/估價關鍵字仍建案不消失
   assert.ok(isFixflowText("保養"));
   assert.ok(isFixflowText("自動門保養"));
   assert.equal(classifyFixflow("自動門保養").category, "保養維護");
+  assert.equal(classifyFixflow("自動門產品詢價").category, "產品詢價");
   assert.equal(menu.areas[5].action.type, "uri");
   assert.equal(menu.areas[5].action.uri, "tel:+886422911234");
   // bounds：3 欄寬度加總 2500、2 列各 843、不重疊
@@ -1304,13 +1326,13 @@ test("圖文選單端點：授權＋建選單→上傳圖→設預設→查詢�
   assert.equal(ok.status, 200);
   assert.deepEqual(await ok.json(), {
     ok: true, richMenuId: "richmenu-test-1",
-    websiteUrl: "https://auto-door.com.tw", deletedOldRichMenuId: "richmenu-old-0",
+    websiteUrl: "https://m.auto-door.com.tw/shop.php", deletedOldRichMenuId: "richmenu-old-0",
   });
   assert.ok(calls.some((c) => c.opts.method === "DELETE" &&
     c.url.endsWith("/v2/bot/richmenu/richmenu-old-0")), "舊選單應被清理");
   const createBody = JSON.parse(calls.find((c) =>
     c.url.endsWith("/v2/bot/richmenu") && c.opts.method === "POST").opts.body);
-  assert.equal(createBody.areas[2].action.uri, "https://auto-door.com.tw");
+  assert.equal(createBody.areas[2].action.uri, "https://m.auto-door.com.tw/shop.php");
   assert.ok(calls.some((c) => c.url.includes("api-data.line.me") && c.url.includes("/content")));
   assert.ok(calls.some((c) => c.url.endsWith("/v2/bot/user/all/richmenu/richmenu-test-1")));
   assert.equal(kv.store.get("fixflow:richMenuId"), "richmenu-test-1");
@@ -1319,7 +1341,7 @@ test("圖文選單端點：授權＋建選單→上傳圖→設預設→查詢�
   }), env, fetchImpl);
   const statusBody = await status.json();
   assert.equal(statusBody.defaultRichMenuId, "richmenu-test-1");
-  assert.equal(statusBody.websiteUrl, "https://auto-door.com.tw");
+  assert.equal(statusBody.websiteUrl, "https://m.auto-door.com.tw/shop.php");
   // 官網連結可換設定（只收 https），換後存 KV 供下次建選單使用
   const setWeb = await handleRequest(new Request("https://worker.example/fixflow/website", {
     method: "POST", headers: { Authorization: `Bearer ${QUEUE_TOKEN}` },
@@ -1621,4 +1643,23 @@ test("緊急卡片：分類與急迫標籤不重複顯示「緊急」", () => {
   }
   assert.doesNotMatch(fixflowRuleSummary({ category: "緊急", emergency: true,
     urgency: "high", info, missing: [], status: "待處理" }), /緊急（緊急）/);
+});
+
+test("簡易排除：postback 與打字都回基礎判斷卡、不建案不進佇列", async () => {
+  const kv = mockKV();
+  const env = mockEnv(kv);
+  const pb = { type: "postback", timestamp: 1797660000000, replyToken: "rt-ts",
+    source: { type: "user", userId: "U123" },
+    postback: { data: "action=fixflow_troubleshoot" } };
+  const r1 = await postWebhook(env, [pb]);
+  assert.equal(r1.res.status, 200);
+  assert.equal(kv.store.size, 0);
+  const replyBody = JSON.parse(r1.calls[0].opts.body);
+  assert.equal(replyBody.messages[0].type, "flex");
+  assert.ok(JSON.stringify(replyBody).includes("簡易排除"));
+  assert.ok(JSON.stringify(replyBody).includes("還是不行，登記維修"));
+  const r2 = await postWebhook(env, [textEvent({ text: "簡易排除", id: "ts2" })]);
+  assert.equal(r2.res.status, 200);
+  assert.equal(kv.store.size, 0);
+  assert.ok(JSON.stringify(JSON.parse(r2.calls[0].opts.body)).includes("感應不到人"));
 });

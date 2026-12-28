@@ -92,7 +92,7 @@ export function toQueueRecord(event) {
 // 關鍵字不用太泛的單字「門」，避免一般訊息誤判。
 export const FIXFLOW_KEYWORDS = [
   "自動門", "感應門", "電動門", "玻璃門", "門弓器", "地鉸鏈",
-  "LTN", "HOTRON", "感應器", "機組", "詢價", "估價", "保養",
+  "LTN", "HOTRON", "感應器", "機組", "詢價", "估價", "保養", "新機安裝",
   "遙控器沒反應", "感應不到", "門卡住", "門不開", "門不關", "門異音", "門馬達",
   "刷卡門禁", "門禁", "門感應", "門片", "裝門", "換門", "維修", "修理",
   // 次要詞（目標店家以自動門為主，捲門類保留但不主打）
@@ -124,8 +124,10 @@ export function classifyFixflow(text) {
     return { category: "緊急", urgency: "high", emergency: true, safety: "先切掉門的電源、不要站在門的作動範圍內；有人受傷先打 119。" };
   }
   let category = "自動門維修";
-  if (/詢價|LTN|HOTRON|感應器|機組/.test(t) && !/新裝|安裝|換新|裝門|換門/.test(t)) category = "產品詢價";
-  else if (/新裝|安裝|估價|報價|換新|新門|裝門|換門/.test(t)) category = "新裝估價";
+  // 詢價＋估價合併「新機安裝」（2026-12-28 使用者定）：新裝/安裝/估價都走新機安裝；
+  // 純產品詢價（型號/零件）仍分產品詢價，關鍵字建案不消失
+  if (/新機安裝|新裝|安裝|估價|報價|換新|新門|裝門|換門/.test(t)) category = "新機安裝";
+  else if (/詢價|LTN|HOTRON|感應器|機組/.test(t)) category = "產品詢價";
   else if (/保養|維護|定期檢查|上油/.test(t)) category = "保養維護";
   const urgency = /門不開|門不關|門卡住|感應不到|遙控器沒反應/.test(t) ? "high" : "medium";
   return { category, urgency, emergency: false, safety: "" };
@@ -157,10 +159,15 @@ export function extractFixflowInfo(text) {
   };
 }
 
-export function fixflowMissing(info) {
+export function fixflowMissing(info, category = "") {
   const missing = [];
-  if (!info.doorType) missing.push("門的種類（自動門/玻璃門/鐵捲門）");
-  if (!info.symptom) missing.push("門的狀況（不開/不關/卡住/異音）");
+  if (category === "新機安裝" || category === "新裝估價" || category === "產品詢價") {
+    // 新機安裝/詢價追問需求，不問故障狀況
+    if (!info.doorType && !info.symptom) missing.push("需求（新裝/換機/想問的產品型號）");
+  } else {
+    if (!info.doorType) missing.push("門的種類（自動門/玻璃門/鐵捲門）");
+    if (!info.symptom) missing.push("門的狀況（不開/不關/卡住/異音）");
+  }
   if (!info.company) missing.push("公司或門市名稱");
   if (!info.area) missing.push("地點（所在區域）");
   if (!info.phone) missing.push("聯絡電話");
@@ -285,9 +292,10 @@ export const FIXFLOW_DEFAULT_SHOP_PHONE = "04-2291-1234";
 // 客戶案件卡絕不放此連結（表內有所有客戶個資）。
 export const FIXFLOW_SHEET_URL_KEY = "fixflow:sheetUrl";
 // 圖文選單「公司介紹」官網連結：存 KV 可換店家官網，不寫死交付版；
-// POST /fixflow/website {url} 設定（只收 https），沒設定用示範官網。
+// POST /fixflow/website {url} 設定（只收 https），沒設定用示範官網產品介紹頁
+// （2026-12-28 使用者定：公司介紹直接連產品介紹，不是首頁；實開驗證產品目錄頁）。
 export const FIXFLOW_WEBSITE_URL_KEY = "fixflow:websiteUrl";
-export const FIXFLOW_DEFAULT_WEBSITE_URL = "https://auto-door.com.tw";
+export const FIXFLOW_DEFAULT_WEBSITE_URL = "https://m.auto-door.com.tw/shop.php";
 
 // 未聯絡逾時提醒＋每日未處理彙總（2026-12-28 使用者選定，目的：系統接完
 // 老闆不能不知道）。案件索引 fixflow:case:<leadId> 存完整狀態（TTL 30 天，
@@ -396,7 +404,7 @@ export function fixflowQuickReply(missing = [], leadId = "") {
     pairs = [
       ["🚪 門不開", "自動門門不開"],
       ["👀 感應不到", "自動門感應不到人"],
-      ["📐 新裝估價", "想新裝自動門估價"],
+      ["📐 新機安裝", "想新機安裝自動門，請估價"],
       ["🧰 保養", "自動門保養"],
       ["🚨 緊急狀況", "自動門緊急狀況"],
     ];
@@ -543,6 +551,60 @@ export function fixflowOwnerCard({ leadId, isNew, category, urgency, emergency, 
   };
 }
 
+
+// 簡易排除（2026-12-28 使用者定）：選單一格傳基礎判斷知識，先自己檢查看看，
+// 不亂診斷電路故障；還是不行一鍵登記維修。緊急狀況先安全提醒。
+export const FIXFLOW_TROUBLESHOOT_SECTIONS = [
+  ["👀 感應不到人", "用乾布擦感應器鏡面；看感應器前方有沒有海報、盆栽擋住；站到門前正中間再試一次。"],
+  ["🧱 門卡住／有異音", "看軌道和門下方有沒有石頭、垃圾卡住，清掉再試；不要硬推門片，推不動就停。"],
+  ["🚪 門一直不關", "看感應範圍裡有沒有人站著、推車或箱子擋著；移開等幾秒，門應該自己關。"],
+  ["🎮 遙控器沒反應", "先換遙控器電池；靠近一點再按；還是不行可能是接收或機組問題，登記維修。"],
+  ["🔌 停電時", "先確認是整棟停電還是只有門沒電；多數自動門可輕推門片手動開，推不動不要硬拉，打給店家。"],
+];
+export function isTroubleshootText(text) {
+  return /^(自動門)?簡易排除(教學)?$/.test(String(text || "").trim());
+}
+export function fixflowTroubleshootText() {
+  const lines = ["🔧 簡易排除：先自己檢查看看，多數小狀況這樣就好。"];
+  for (const [title, body] of FIXFLOW_TROUBLESHOOT_SECTIONS) lines.push(`${title}：${body}`);
+  lines.push("🚨 夾到人、冒煙、漏電、門失控：先切掉門的電源、不要站在門的作動範圍內，有人受傷先打 119，再登記緊急。");
+  lines.push("試完還是不行，點「還是不行，登記維修」我幫你建案件。");
+  return lines.join("\n");
+}
+export function fixflowTroubleshootCard(shopPhone = "") {
+  const body = [
+    { type: "text", text: "先自己檢查看看，多數小狀況這樣就好。不用拆機組、不用碰電線。", size: "md", color: "#666666", wrap: true },
+  ];
+  for (const [title, text] of FIXFLOW_TROUBLESHOOT_SECTIONS) {
+    body.push({ type: "text", text: title, size: "lg", weight: "bold", color: "#6A1B9A", margin: "lg" });
+    body.push({ type: "text", text, size: "md", color: "#111111", wrap: true, margin: "sm" });
+  }
+  body.push({ type: "text", wrap: true, size: "md", weight: "bold", color: "#D32F2F", margin: "lg",
+    text: "🚨 夾到人、冒煙、漏電、門失控：先切掉門的電源、不要站在門的作動範圍內，有人受傷先打 119，再登記緊急。" });
+  const footerButtons = [
+    { type: "button", style: "primary", height: "md", color: "#E65100",
+      action: { type: "message", label: "還是不行，登記維修", text: "簡易排除後還是不行，想登記自動門維修" } },
+  ];
+  const shopTel = telUri(shopPhone);
+  if (shopTel) {
+    footerButtons.push({ type: "button", style: "secondary", height: "md",
+      action: { type: "uri", label: "📞 打給店家", uri: shopTel } });
+  }
+  return {
+    type: "flex",
+    altText: truncateText(fixflowTroubleshootText(), 400),
+    contents: {
+      type: "bubble", size: "mega",
+      header: { type: "box", layout: "vertical", backgroundColor: "#6A1B9A", paddingAll: "16px", contents: [
+        { type: "text", text: "🔧 簡易排除", size: "xxl", weight: "bold", color: "#FFFFFF" },
+        { type: "text", text: "基礎判斷，先檢查看看", size: "md", color: "#FFFFFF", margin: "sm" },
+      ]},
+      body: { type: "box", layout: "vertical", paddingAll: "16px", contents: body },
+      footer: { type: "box", layout: "vertical", spacing: "sm", paddingAll: "12px", contents: footerButtons },
+    },
+  };
+}
+
 // LINE API 呼叫一律帶逾時並回傳狀態/錯誤（2026-12-28 深夜除錯）：
 // 舊版無逾時、失敗無聲，呼叫卡住時 webhook handler 跟著卡，
 // 佇列還沒寫就中斷＝案件整筆消失，LINE 重送又被去重擋掉。
@@ -635,7 +697,7 @@ export async function deliverFixflow(fetchImpl, env, { recordKey, record, replyT
     company: ff.company || "", area: ff.area || "", phone: ff.phone || "",
     preferredTime: ff.preferredTime || "", doorType: ff.doorType || "", symptom: ff.symptom || "",
   };
-  const missing = Array.isArray(ff.missing) ? ff.missing : fixflowMissing(info);
+  const missing = Array.isArray(ff.missing) ? ff.missing : fixflowMissing(info, ff.category || "");
   const text = (ff.allMessages && ff.allMessages[ff.allMessages.length - 1]) || record.text || "";
   const safety = ff.safety || (ff.emergency
     ? (FIXFLOW_EMERGENCY[Object.keys(FIXFLOW_EMERGENCY).find((k) => text.includes(k))] || "")
@@ -796,7 +858,7 @@ export function mergeFixflowCaseRecord(existing, record, now = Date.now()) {
     const v = ff[k] !== undefined ? ff[k] : (ff.info && ff.info[k]);
     if (v) info[k] = v;
   }
-  const missing = ff.missing !== undefined ? ff.missing : fixflowMissing(info);
+  const missing = ff.missing !== undefined ? ff.missing : fixflowMissing(info, ff.category || prev.category || "");
   const status = ff.status || prev.status || "待處理";
   const messages = ff.allMessages && ff.allMessages.length
     ? ff.allMessages
@@ -1063,7 +1125,7 @@ export async function aiPolishSummary(fetchImpl, env, caseInfo) {
         body: JSON.stringify({
           model,
           messages: [
-            { role: "system", content: "你是自動門維修接單助理。依案件資料回 JSON：{\"summary\":\"一句話中文摘要\",\"category\":\"自動門維修|新裝估價|保養維護|產品詢價|緊急\"}。不要報價、不要承諾到場時間。" },
+            { role: "system", content: "你是自動門維修接單助理。依案件資料回 JSON：{\"summary\":\"一句話中文摘要\",\"category\":\"自動門維修|新機安裝|保養維護|產品詢價|緊急\"}。不要報價、不要承諾到場時間。" },
             { role: "user", content: JSON.stringify({ messages: caseInfo.messages || [], info: caseInfo.info, missing: caseInfo.missing, ruleSummary: caseInfo.summary }) },
           ],
           temperature: 0.2,
@@ -1336,18 +1398,19 @@ export async function handleScheduled(env, fetchImpl = fetch, now = Date.now(), 
 }
 
 // ---------- FixFlow 圖文選單（rich menu 六格） ----------
-// 維修/估價/詢價/緊急送訊息開案件（文字經 classifyFixflow 驗證分類正確），
-// 公司介紹開官網（KV fixflow:websiteUrl 可換，預設示範官網）、聯絡撥號示範店家。
-// 保養不在選單格，但關鍵字「保養」與情境按鈕仍可開保養維護案件。
+// 維修/新機安裝/緊急送訊息開案件（文字經 classifyFixflow 驗證分類正確），
+// 公司介紹開官網產品介紹頁（KV fixflow:websiteUrl 可換，預設示範產品頁）、
+// 簡易排除 postback 回基礎判斷卡、聯絡撥號示範店家。
+// 詢價/估價合併新機安裝一格；保養/詢價/估價關鍵字仍可建案不消失。
 // 選單常駐對話下方，與快速回覆（輸入框上方）共存不打架；
 // 一般管家使用時選單也在（示範期同一個 OA），正式交付店家 OA 時即為店家選單。
 export function fixflowRichMenu(shopPhone, websiteUrl) {
   const cellW = [833, 833, 834];
   const actions = [
     { type: "message", label: "維修", text: "新案件，自動門門不開想預約維修" },
-    { type: "message", label: "估價", text: "想新裝自動門估價" },
+    { type: "message", label: "新機安裝", text: "想新機安裝自動門，請估價" },
     { type: "uri", label: "公司介紹", uri: validWebsiteUrl(websiteUrl) || FIXFLOW_DEFAULT_WEBSITE_URL },
-    { type: "message", label: "詢價", text: "自動門產品詢價" },
+    { type: "postback", label: "簡易排除", data: "action=fixflow_troubleshoot", displayText: "簡易排除" },
     { type: "message", label: "緊急", text: "自動門緊急狀況" },
     { type: "uri", label: "聯絡", uri: telUri(shopPhone) || "tel:+886422911234" },
   ];
@@ -1459,7 +1522,7 @@ export function parsePostback(data) {
   if (typeof data !== "string") return null;
   const params = new URLSearchParams(data);
   const action = params.get("action");
-  if (!["done", "snooze", "fixflow_contacted", "fixflow_done", "fixflow_photo"].includes(action)) return null;
+  if (!["done", "snooze", "fixflow_contacted", "fixflow_done", "fixflow_photo", "fixflow_troubleshoot"].includes(action)) return null;
   return { action, id: (params.get("id") || "").slice(0, 64) };
 }
 
@@ -1559,7 +1622,7 @@ export async function handleRequest(request, env, fetchImpl = fetch, ctx = null)
   const path = url.pathname;
 
   if (path === "/health" && request.method === "GET") {
-    return jsonResponse({ ok: true, fixflow: "demo-autodoor-purge-2026-12-28" });
+    return jsonResponse({ ok: true, fixflow: "demo-autodoor-menu2-2026-12-28" });
   }
 
   // FixFlow 老闆通知對象：存 KV，不寫死在公開 repo；示範期設使用者本人
@@ -1877,6 +1940,15 @@ export async function handleRequest(request, env, fetchImpl = fetch, ctx = null)
         const parsed = parsePostback(event.postback && event.postback.data);
         if (!parsed) continue; // 非自家格式丟棄
         const pbSource = event.source || {};
+        if (parsed.action === "fixflow_troubleshoot") {
+          // 簡易排除：回基礎判斷卡，不建案、不進佇列
+          const shopPhone = (await env.QUEUE.get(FIXFLOW_SHOP_PHONE_KEY).catch(() => null))
+            || FIXFLOW_DEFAULT_SHOP_PHONE;
+          await sendReplyMessages(fetchImpl, env, event.replyToken,
+            [fixflowTroubleshootCard(shopPhone)]);
+          accepted++;
+          continue;
+        }
         if (parsed.action === "fixflow_photo") {
           // 客戶點「傳照片」：引導直接傳圖，不進佇列
           await sendReply(fetchImpl, env, event.replyToken,
@@ -2022,7 +2094,7 @@ export async function handleRequest(request, env, fetchImpl = fetch, ctx = null)
           continue;
         }
         const photos = [...(target.photos || []), photo];
-        const missing = fixflowMissing(target.info || {});
+        const missing = fixflowMissing(target.info || {}, target.category || "");
         const record = {
           type: "fixflow_photo",
           text: `【FixFlow 照片 ${target.leadId}】客戶已傳照片（第 ${photos.length} 張，messageId=${photo.messageId || "未知"}），請在 Sheet 案件備註客戶已傳照片共 ${photos.length} 張。`,
@@ -2104,6 +2176,15 @@ export async function handleRequest(request, env, fetchImpl = fetch, ctx = null)
         continue;
       }
       if (!shouldAccept(event)) continue; // 沒 @ 的群組訊息：丟棄、不儲存
+      // 簡易排除打字也通：回基礎判斷卡，不併未結案件、不建案
+      if (event.message && isTroubleshootText(event.message.text)) {
+        const shopPhone = (await env.QUEUE.get(FIXFLOW_SHOP_PHONE_KEY).catch(() => null))
+          || FIXFLOW_DEFAULT_SHOP_PHONE;
+        await sendReplyMessages(fetchImpl, env, event.replyToken,
+          [fixflowTroubleshootCard(shopPhone)]);
+        accepted++;
+        continue;
+      }
       // FixFlow 示範版：只處理 1:1；維修關鍵字或未結案件的補充訊息走接單流程
       const src = event.source || {};
       if (src.type === "user" && src.userId && !keywordReply(event.message.text)) {
@@ -2175,7 +2256,7 @@ export async function handleRequest(request, env, fetchImpl = fetch, ctx = null)
             createdAt = open.createdAt || event.timestamp || Date.now();
           }
           const cls = classifyFixflow(allMessages.join(" "));
-          const missing = fixflowMissing(mergedInfo);
+          const missing = fixflowMissing(mergedInfo, cls.category);
           const replyText = fixflowReply({
             leadId, isNew, missing, emergency: cls.emergency, safety: cls.safety,
           });
