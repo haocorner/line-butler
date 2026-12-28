@@ -216,6 +216,45 @@ export function fixflowOwnerText({ leadId, isNew, category, urgency, emergency, 
   return lines.join("\n");
 }
 
+
+// 明確管家指令（2026-12-28 使用者定原則）：有未結 FixFlow 案件時，
+// 所有 1:1 訊息優先併案＋情境按鈕，只有這些指令才回一般管家。
+export function isButlerCommand(text) {
+  const t = normalizeKeyword(String(text || ""));
+  if (Object.prototype.hasOwnProperty.call(KEYWORD_REPLIES, t)) return true;
+  return /查清單|取消.*提醒|提醒我|設提醒|新增提醒|交代過什麼/.test(t);
+}
+
+// open 狀態遺失時（handler 中斷/結案競態）從佇列找最近未完成案件：
+// 只在補充訊息且無 open 時呼叫，KV list 成本可接受。
+export async function findRecentFixflowCase(env, userId) {
+  try {
+    const listed = await env.QUEUE.list();
+    let best = null;
+    for (const { name } of listed.keys) {
+      if (isInternalKey(name)) continue;
+      const raw = await env.QUEUE.get(name).catch(() => null);
+      if (!raw) continue;
+      let rec;
+      try { rec = JSON.parse(raw); } catch { continue; }
+      if (rec.type !== "fixflow" || rec.userId !== userId || !rec.fixflow) continue;
+      if (!best || (rec.timestamp || 0) > (best.timestamp || 0)) best = rec;
+    }
+    if (!best) return null;
+    const ff = best.fixflow;
+    return {
+      leadId: ff.leadId, createdAt: ff.createdAt || best.timestamp,
+      info: {
+        phone: ff.phone || "", area: ff.area || "", preferredTime: ff.preferredTime || "",
+        doorType: ff.doorType || "", symptom: ff.symptom || "", company: ff.company || "",
+      },
+      messages: ff.allMessages || [], photos: ff.photos || [],
+      category: ff.category, urgency: ff.urgency, emergency: ff.emergency,
+      status: ff.status || "待處理", photoOwnerNotified: false,
+    };
+  } catch { return null; }
+}
+
 // ---------- FixFlow 介面（2026-12-28 卡片＋情境按鈕） ----------
 // 示範店家電話：僅示範設定（泰山自動門公開電話），正式交付換店家自己的；
 // 可用 POST /fixflow/shop {phone} 存 KV 覆蓋，不用改程式。
@@ -728,7 +767,7 @@ export async function handleRequest(request, env, fetchImpl = fetch, ctx = null)
   const path = url.pathname;
 
   if (path === "/health" && request.method === "GET") {
-    return jsonResponse({ ok: true, fixflow: "demo-autodoor-manualfix-2026-12-28" });
+    return jsonResponse({ ok: true, fixflow: "demo-autodoor-route-2026-12-28" });
   }
 
   // FixFlow 老闆通知對象：存 KV，不寫死在公開 repo；示範期設使用者本人
@@ -1070,17 +1109,31 @@ export async function handleRequest(request, env, fetchImpl = fetch, ctx = null)
         const seqKey = `fixflow:seq:${stamp}`;
         // KV 讀取平行化：reply token 有時效，秒回前少做循序 KV 操作
         const pendingPhotosKey = `fixflow:pending-photos:${src.userId}`;
-        const [openRaw, seenRaw, seqRaw, shopPhoneRaw, pendingPhotosRaw] = await Promise.all([
+        const lastKey = `fixflow:last:${src.userId}`;
+        const [openRaw, lastRaw, seenRaw, seqRaw, shopPhoneRaw, pendingPhotosRaw] = await Promise.all([
           env.QUEUE.get(openKey).catch(() => null),
+          env.QUEUE.get(lastKey).catch(() => null),
           seenKey ? env.QUEUE.get(seenKey).catch(() => null) : Promise.resolve(null),
           env.QUEUE.get(seqKey).catch(() => null),
           env.QUEUE.get(FIXFLOW_SHOP_PHONE_KEY).catch(() => null),
           env.QUEUE.get(pendingPhotosKey).catch(() => null),
         ]);
         const shopPhone = shopPhoneRaw || FIXFLOW_DEFAULT_SHOP_PHONE;
-        let open = null;
-        try { open = JSON.parse(openRaw || "null"); } catch { open = null; }
-        const routeFixflow = isFixflowText(text0) || (open && !wantsNew && isSupplementText(text0, info));
+        const parseCase = (raw) => { try { return JSON.parse(raw || "null"); } catch { return null; } };
+        let open = parseCase(openRaw);
+        const last = parseCase(lastRaw);
+        // 路由原則（2026-12-28 使用者定）：有未結案件時所有 1:1 優先併案，
+        // 只有明確管家指令才回管家；open 遺失時，強補充訊息（電話/區域/
+        // 公司/時間）從佇列最近案件或最近案件找回併案，不掉回管家
+        // （FF-006 補資料只回「收到，我先記下來」教訓）。
+        const strongSupplement = isSupplementText(text0, info)
+          && Boolean(info.phone || info.area || info.company || info.preferredTime);
+        if (!open && !wantsNew && strongSupplement && !isButlerCommand(text0)) {
+          open = await findRecentFixflowCase(env, src.userId)
+            || (last && last.leadId ? last : null);
+        }
+        const routeFixflow = !isButlerCommand(text0)
+          && (isFixflowText(text0) || (open && !wantsNew));
         if (routeFixflow) {
           if (seenRaw === "1") continue; // 已完整處理過的重送才跳過
           const isNew = !open || wantsNew;

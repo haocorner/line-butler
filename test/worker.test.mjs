@@ -159,7 +159,7 @@ test("/push：需 Bearer，呼叫 LINE push API 並回傳結果", async () => {
 test("/health：免授權回 ok，不洩漏設定", async () => {
   const res = await handleRequest(new Request("https://w/health"), mockEnv(mockKV()));
   assert.equal(res.status, 200);
-  assert.deepEqual(await res.json(), { ok: true, fixflow: "demo-autodoor-manualfix-2026-12-28" });
+  assert.deepEqual(await res.json(), { ok: true, fixflow: "demo-autodoor-route-2026-12-28" });
 });
 
 test("/queue：沒訊息時不呼叫 KV list（省免費額度）；ack 不撤旗標、旗標夠舊才撤", async () => {
@@ -957,4 +957,52 @@ test("FixFlow 投遞全失敗：diag 必寫、案件標 failed 不卡 pending", 
   const diag = JSON.parse(kv.store.get("fixflow:diag"));
   assert.equal(diag.length, 1);
   assert.equal(diag[0].reply.ok, false);
+});
+
+test("路由原則：未結案件中補充資料/一般短句都併案回案件卡，管家指令才回管家", async () => {
+  const kv = mockKV();
+  const env = mockEnv(kv);
+  await kv.put("fixflow:owner", "U-owner");
+  const r1 = await postWebhook(env, [textEvent({ text: "新案件，自動門門卡住", id: "rt1" })]);
+  const leadId = queueRecords(kv)[0].fixflow.leadId;
+  // 補充資料併案、回案件卡（不是管家 ack）
+  const r2 = await postWebhook(env, [textEvent({ text: "泰山門市 台中市北屯區 0912-345-678 明天下午方便", id: "rt2" })]);
+  const card2 = JSON.parse(r2.calls[0].opts.body).messages[0];
+  assert.equal(card2.type, "flex");
+  assert.match(card2.altText, new RegExp(leadId));
+  assert.match(card2.altText, /資料齊了/);
+  assert.equal(queueRecords(kv)[1].fixflow.leadId, leadId);
+  // 一般短句也併案、不跳回管家
+  const r3 = await postWebhook(env, [textEvent({ text: "好，謝謝你喔，麻煩盡快", id: "rt3" })]);
+  const card3 = JSON.parse(r3.calls[0].opts.body).messages[0];
+  assert.equal(card3.type, "flex");
+  assert.equal(queueRecords(kv)[2].fixflow.leadId, leadId);
+  // 明確管家指令回管家
+  const r4 = await postWebhook(env, [textEvent({ text: "查清單", id: "rt4" })]);
+  assert.equal(queueRecords(kv)[3].type, undefined);
+  const r5 = await postWebhook(env, [textEvent({ text: "明天早上8點提醒我出門", id: "rt5" })]);
+  assert.equal(JSON.parse(r5.calls[0].opts.body).messages[0].text, "收到，我先記下來");
+});
+
+test("路由原則：open 遺失時強補充從佇列最近案件找回併案；結案後關鍵字開新案", async () => {
+  const kv = mockKV();
+  const env = mockEnv(kv);
+  await kv.put("fixflow:owner", "U-owner");
+  await postWebhook(env, [textEvent({ text: "新案件，自動門門卡住", id: "rt6" })]);
+  const leadId = queueRecords(kv)[0].fixflow.leadId;
+  // 模擬 open/last 遺失（手動模式 handler 中斷）
+  await kv.delete("fixflow:open:U123");
+  await kv.delete("fixflow:last:U123");
+  const r = await postWebhook(env, [textEvent({ text: "泰山門市 台中市北屯區 0912-345-678 明天下午方便", id: "rt7" })]);
+  const card = JSON.parse(r.calls[0].opts.body).messages[0];
+  assert.equal(card.type, "flex");
+  assert.match(card.altText, new RegExp(leadId));
+  assert.match(card.altText, /資料齊了/);
+  // 結案後傳維修關鍵字開新案
+  await kv.delete("fixflow:open:U123");
+  const r2 = await postWebhook(env, [textEvent({ text: "自動門感應不到人", id: "rt8" })]);
+  const recs = queueRecords(kv);
+  const lastRec = recs[recs.length - 1];
+  assert.equal(lastRec.fixflow.isNew, true);
+  assert.notEqual(lastRec.fixflow.leadId, leadId);
 });
