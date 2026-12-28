@@ -2953,7 +2953,7 @@ export async function handleRequest(request, env, fetchImpl = fetch, ctx = null)
   };
   const url = new URL(request.url);
   const path = url.pathname;
-  await loadShopConfig(env).catch(() => {});
+  await loadShopConfig(env, path === "/fixflow/status" || path === "/fixflow/shop-config").catch(() => {});
 
   if (path === "/health" && request.method === "GET") {
     return jsonResponse({ ok: true, fixflow: FIXFLOW_MODULE.version });
