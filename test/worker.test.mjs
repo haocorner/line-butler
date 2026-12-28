@@ -159,7 +159,7 @@ test("/push：需 Bearer，呼叫 LINE push API 並回傳結果", async () => {
 test("/health：免授權回 ok，不洩漏設定", async () => {
   const res = await handleRequest(new Request("https://w/health"), mockEnv(mockKV()));
   assert.equal(res.status, 200);
-  assert.deepEqual(await res.json(), { ok: true, fixflow: "demo-autodoor-fix1-2026-12-28" });
+  assert.deepEqual(await res.json(), { ok: true, fixflow: "demo-autodoor-fast-2026-12-28" });
 });
 
 test("/queue：沒訊息時不呼叫 KV list（省免費額度）；ack 不撤旗標、旗標夠舊才撤", async () => {
@@ -468,4 +468,81 @@ test("秒回失敗重試：帶快速回覆被拒時退回純文字再送", async
   assert.ok(calls[0].messages[0].quickReply);
   assert.equal(calls[1].messages[0].quickReply, undefined);
   assert.match(calls[1].messages[0].text, /FF-\d{8}-001/);
+});
+
+test("FixFlow 即時老闆通知：新案推、補充未齊不推、資料齊全推、一般訊息不推", async () => {
+  const kv = mockKV();
+  kv.store.set("fixflow:owner", "U-owner");
+  const env = mockEnv(kv);
+  const pushes = (calls) => calls.filter((c) => c.url.includes("/push"));
+  const r1 = await postWebhook(env, [textEvent({ text: "自動門感應不到人，門不開", id: "ffo1" })]);
+  assert.equal(pushes(r1.calls).length, 1);
+  const ownerBody = JSON.parse(pushes(r1.calls)[0].opts.body);
+  assert.equal(ownerBody.to, "U-owner");
+  assert.match(ownerBody.messages[0].text, /新案件/);
+  assert.match(ownerBody.messages[0].text, /FF-\d{8}-001/);
+  assert.match(ownerBody.messages[0].text, /還缺/);
+  // 補充但未齊（只補電話）不推老闆
+  const r2 = await postWebhook(env, [textEvent({ text: "0912345678", id: "ffo2" })]);
+  assert.equal(pushes(r2.calls).length, 0);
+  // 補齊推一次，且公司名擷取正確（不是地點）
+  const r3 = await postWebhook(env, [
+    textEvent({ text: "泰山門市 台中市北屯區 明天下午方便", id: "ffo3" }),
+  ]);
+  assert.equal(pushes(r3.calls).length, 1);
+  assert.match(JSON.parse(pushes(r3.calls)[0].opts.body).messages[0].text, /資料齊全/);
+  assert.match(JSON.parse(pushes(r3.calls)[0].opts.body).messages[0].text, /泰山門市/);
+  const recs = queueRecords(kv);
+  assert.equal(recs[2].fixflow.company, "泰山門市");
+  assert.equal(recs[2].fixflow.ownerNotified, true);
+  // 一般管家訊息不推老闆
+  const r4 = await postWebhook(env, [textEvent({ text: "明天早上8點提醒我出門", id: "ffo4" })]);
+  assert.equal(pushes(r4.calls).length, 0);
+});
+
+test("FixFlow 緊急補充也即時推老闆；/fixflow/owner 需授權", async () => {
+  const kv = mockKV();
+  const env = mockEnv(kv);
+  const noAuth = await handleRequest(new Request("https://worker.example/fixflow/owner", {
+    method: "POST", headers: { "Content-Type": "application/json" },
+    body: JSON.stringify({ userId: "U-owner" }),
+  }), env, async () => new Response("{}"));
+  assert.equal(noAuth.status, 401);
+  const okRes = await handleRequest(new Request("https://worker.example/fixflow/owner", {
+    method: "POST",
+    headers: { "Content-Type": "application/json", Authorization: `Bearer ${QUEUE_TOKEN}` },
+    body: JSON.stringify({ userId: "U-owner" }),
+  }), env, async () => new Response("{}"));
+  assert.equal(okRes.status, 200);
+  assert.equal(kv.store.get("fixflow:owner"), "U-owner");
+  await postWebhook(env, [textEvent({ text: "自動門門異音", id: "ffe1" })]);
+  const r2 = await postWebhook(env, [textEvent({ text: "門夾到人了", id: "ffe2" })]);
+  const pushes = r2.calls.filter((c) => c.url.includes("/push"));
+  assert.equal(pushes.length, 1);
+  assert.match(JSON.parse(pushes[0].opts.body).messages[0].text, /緊急案件/);
+});
+
+test("FixFlow 秒回失敗：push 補送客戶確認，不無聲消失", async () => {
+  const kv = mockKV();
+  const env = mockEnv(kv);
+  const body = JSON.stringify({ destination: "Uxxx", events: [
+    textEvent({ text: "自動門感應不到人，門不開，想預約維修", id: "ffr1" }),
+  ]});
+  const calls = [];
+  const fetchImpl = async (url, opts) => {
+    calls.push({ url, opts });
+    if (url.includes("/reply")) return new Response("{}", { status: 400 });
+    return new Response("{}", { status: 200 });
+  };
+  const req = new Request("https://worker.example/webhook", {
+    method: "POST",
+    headers: { "Content-Type": "application/json", "X-Line-Signature": sign(body) },
+    body,
+  });
+  await handleRequest(req, env, fetchImpl);
+  const pushes = calls.filter((c) => c.url.includes("/push"));
+  assert.equal(pushes.length, 1);
+  assert.equal(JSON.parse(pushes[0].opts.body).to, "U123");
+  assert.match(JSON.parse(pushes[0].opts.body).messages[0].text, /FF-\d{8}-001/);
+  assert.equal(queueRecords(kv)[0].fixflow.replyDelivered, true);
 });

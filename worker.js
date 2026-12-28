@@ -84,6 +84,10 @@ export function toQueueRecord(event) {
 // 分類/寫 Sheet/Email 老闆/push 一次確認。AI 不報價、不承諾到場時間。
 // 案件狀態存 KV fixflow:open:<userId>（TTL 24h），補充訊息併同一案；
 // fixflow:seen:<eventId> 去重；fixflow:seq:<日期> 案件序號。
+// 即時性（2026-12-28 延遲修）：新案/緊急/資料齊全時 Worker 立即 push 老闆
+// （fixflow:owner 存老闆 userId，POST /fixflow/owner 設定，不寫死程式碼），
+// 不等 hook agent（實測 agent 段 3–6 分鐘）；agent 改背景同步 Sheet/Email。
+// push 扣額度：每案最多新案 1 則＋資料齊全 1 則，補充未齊不推。
 // 這些內部 key 不進 /queue 清單（isInternalKey 過濾），不影響原管家佇列。
 // 關鍵字不用太泛的單字「門」，避免一般訊息誤判。
 export const FIXFLOW_KEYWORDS = [
@@ -138,8 +142,8 @@ export function extractFixflowInfo(text) {
   const symptomMatch = t.match(/感應不到|遙控器沒反應|門不開|門不關|門卡住|門異音|不開|不關|卡住|異音|沒反應/);
   // B2B 情境：公司/門市名稱（「公司：○○」「○○門市/藥局/醫院」等）
   const companyMatch =
-    t.match(/(?:公司|門市|店名|單位)(?:名稱)?[：:\s]+([^\s，。,、]{2,20})/) ||
-    t.match(/([\u4e00-\u9fffA-Za-z0-9]{2,12}(?:股份有限公司|有限公司|公司|門市|藥局|醫院|銀行|飯店|便利商店|超商|診所|大樓|商場))/);
+    t.match(/([\u4e00-\u9fffA-Za-z0-9]{2,12}(?:股份有限公司|有限公司|公司|門市|藥局|醫院|銀行|飯店|便利商店|超商|診所|大樓|商場))/) ||
+    t.match(/(?:公司|門市|店名|單位)(?:名稱)?[：:]+([^\s，。,、]{2,20})/);
   return {
     phone: phoneMatch ? phoneMatch[0].replace(/[-\s]/g, "") : "",
     area: areaMatch ? areaMatch[1].replace(/\s+/g, "") : "",
@@ -189,6 +193,36 @@ export function fixflowReply({ leadId, isNew, missing, emergency, safety }) {
   }
   lines.push("價格和到場時間要等店家確認，我這邊先不亂報喔。");
   return lines.join("\n");
+}
+
+export const FIXFLOW_OWNER_KEY = "fixflow:owner";
+
+export function fixflowOwnerText({ leadId, isNew, category, urgency, emergency, info, missing, text }) {
+  const head = emergency ? "🚨【FixFlow 緊急案件】" : isNew ? "🔔【FixFlow 新案件】" : "✅【FixFlow 資料齊全】";
+  const lines = [
+    `${head} ${leadId}`,
+    `分類：${category}／急迫度：${urgency === "high" ? "高" : "中"}`,
+  ];
+  if (info.company) lines.push(`公司/門市：${info.company}`);
+  if (info.doorType || info.symptom) lines.push(`狀況：${[info.doorType, info.symptom].filter(Boolean).join(" ")}`);
+  lines.push(`客戶訊息：${String(text || "").slice(0, 120)}`);
+  if (info.area) lines.push(`地點：${info.area}`);
+  if (info.phone) lines.push(`電話：${info.phone}`);
+  if (info.preferredTime) lines.push(`方便時間：${info.preferredTime}`);
+  lines.push(missing.length ? `還缺：${missing.join("、")}` : "資料齊全，請確認後聯絡客戶。");
+  return lines.join("\n");
+}
+
+async function sendPush(fetchImpl, env, to, text) {
+  if (!to || !env.LINE_CHANNEL_ACCESS_TOKEN) return false;
+  try {
+    const res = await fetchImpl(LINE_PUSH_URL, {
+      method: "POST",
+      headers: { "Content-Type": "application/json", Authorization: `Bearer ${env.LINE_CHANNEL_ACCESS_TOKEN}` },
+      body: JSON.stringify({ to, messages: [{ type: "text", text }] }),
+    });
+    return Boolean(res && res.ok);
+  } catch { return false; }
 }
 
 export function isInternalKey(name) {
@@ -380,7 +414,17 @@ export async function handleRequest(request, env, fetchImpl = fetch) {
   const path = url.pathname;
 
   if (path === "/health" && request.method === "GET") {
-    return jsonResponse({ ok: true, fixflow: "demo-autodoor-fix1-2026-12-28" });
+    return jsonResponse({ ok: true, fixflow: "demo-autodoor-fast-2026-12-28" });
+  }
+
+  // FixFlow 老闆通知對象：存 KV，不寫死在公開 repo；示範期設使用者本人
+  if (path === "/fixflow/owner" && request.method === "POST") {
+    if (!isAuthorized(request, env)) return jsonResponse({ error: "unauthorized" }, 401);
+    let body;
+    try { body = await request.json(); } catch { return jsonResponse({ error: "invalid json" }, 400); }
+    if (!body.userId) return jsonResponse({ error: "userId is required" }, 400);
+    await env.QUEUE.put(FIXFLOW_OWNER_KEY, String(body.userId));
+    return jsonResponse({ ok: true });
   }
 
   // FixFlow 結案：agent 處理完且資料齊全後關閉未結案件，下一筆維修開新案
@@ -471,6 +515,28 @@ export async function handleRequest(request, env, fetchImpl = fetch) {
             leadId, createdAt, info: mergedInfo, messages: allMessages,
             category: cls.category, urgency: cls.urgency, emergency: cls.emergency,
           }), { expirationTtl: QUEUE_TTL_SECONDS });
+          // 即時段：客戶秒回（reply 不扣額度）與老闆 push 並行，不等 agent。
+          // 老闆只在新案/緊急/資料齊全時推；補充未齊不推，省 200 則/月額度。
+          const replyText = fixflowReply({
+            leadId, isNew, missing, emergency: cls.emergency, safety: cls.safety,
+          });
+          const shouldNotifyOwner = isNew || cls.emergency || missing.length === 0;
+          const [replyOk, ownerNotified] = await Promise.all([
+            sendReply(fetchImpl, env, event.replyToken, replyText, true),
+            (async () => {
+              if (!shouldNotifyOwner) return false;
+              const ownerId = await env.QUEUE.get(FIXFLOW_OWNER_KEY).catch(() => null);
+              if (!ownerId) return false;
+              return sendPush(fetchImpl, env, ownerId, fixflowOwnerText({
+                leadId, isNew, category: cls.category, urgency: cls.urgency,
+                emergency: cls.emergency, info: mergedInfo, missing, text,
+              }));
+            })(),
+          ]);
+          // 秒回失敗（2026-12-28 實測兩次無回覆、原因不可追）→ push 補送客戶確認，
+          // 只在失敗時扣 1 則額度，保證客戶一定收到案件編號。
+          let replyFallbackPush = false;
+          if (!replyOk) replyFallbackPush = await sendPush(fetchImpl, env, src.userId, replyText);
           const record = {
             ...toQueueRecord(event),
             type: "fixflow",
@@ -481,15 +547,13 @@ export async function handleRequest(request, env, fetchImpl = fetch) {
               preferredTime: mergedInfo.preferredTime, doorType: mergedInfo.doorType,
               symptom: mergedInfo.symptom, company: mergedInfo.company,
               missing, allMessages, createdAt,
+              ownerNotified, replyDelivered: replyOk || replyFallbackPush,
             },
           };
           await env.QUEUE.put(queueKey(event), JSON.stringify(record), {
             expirationTtl: QUEUE_TTL_SECONDS,
           });
           accepted++;
-          await sendReply(fetchImpl, env, event.replyToken, fixflowReply({
-            leadId, isNew, missing, emergency: cls.emergency, safety: cls.safety,
-          }), true);
           await markPending(env);
           continue;
         }
@@ -519,10 +583,11 @@ export async function handleRequest(request, env, fetchImpl = fetch) {
 
   if (path === "/queue" && request.method === "GET") {
     if (!isAuthorized(request, env)) return jsonResponse({ error: "unauthorized" }, 401);
-    let pending = null;
-    if (url.searchParams.get("full") !== "1") {
-      pending = await env.QUEUE.get(PENDING_KEY);
-      if (!pending) return jsonResponse({ ok: true, count: 0, messages: [] });
+    // full 也要先讀旗標：舊版 full 時 pending=null，列空就誤刪新旗標，
+    // 之後 poller 以為佇列空（2026-12-28 補充訊息卡住同型態）
+    const pending = await env.QUEUE.get(PENDING_KEY);
+    if (url.searchParams.get("full") !== "1" && !pending) {
+      return jsonResponse({ ok: true, count: 0, messages: [] });
     }
     const listed = await env.QUEUE.list();
     const messages = [];
