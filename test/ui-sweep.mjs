@@ -60,7 +60,7 @@ const longInfo = {
 const emptyInfo = { company: "", area: "", phone: "", preferredTime: "", doorType: "", symptom: "" };
 const sheetUrl = "https://docs.google.com/spreadsheets/d/TESTSHEET/edit";
 const allMissing = ["門的種類（自動門/玻璃門/鐵捲門）", "門的狀況（不開/不關/卡住/異音）",
-  "公司或門市名稱", "地點（所在區域）", "聯絡電話", "方便聯絡的時間"];
+  "公司/門市或聯絡人姓名", "地址（縣市區＋路名門牌）", "聯絡電話", "方便聯絡的時間"];
 
 // 客戶案件卡：新案全缺 / 資料齊全 / 長資料 / 緊急
 auditCard("客戶卡-新案全缺", fixflowCustomerCard({
@@ -114,7 +114,7 @@ auditCard("老闆卡-逾時提醒", fixflowOwnerCard({
 for (const [name, missing] of [
   ["全缺", allMissing], ["缺門種", ["門的種類（自動門/玻璃門/鐵捲門）"]],
   ["缺狀況", ["門的狀況（不開/不關/卡住/異音）"]], ["缺時間", ["方便聯絡的時間"]],
-  ["缺聯絡資訊", ["公司或門市名稱", "地點（所在區域）", "聯絡電話"]], ["齊全", []],
+  ["缺聯絡資訊", ["公司/門市或聯絡人姓名", "地址（縣市區＋路名門牌）", "聯絡電話"]], ["齊全", []],
 ]) {
   const qr = fixflowQuickReply(missing);
   check(`情境按鈕-${name}: 1–13 顆`, qr.items.length >= 1 && qr.items.length <= 13, `n=${qr.items.length}`);

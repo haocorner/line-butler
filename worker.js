@@ -143,13 +143,16 @@ export function extractFixflowInfo(text) {
     t.match(/([\u4e00-\u9fff]{2,3}[市縣]\s*[\u4e00-\u9fff]{1,3}[區鄉鎮])/) ||
     t.match(/([\u4e00-\u9fff]{1,3}區)/);
   // 完整地址保留（市區＋路街段巷弄號），師傅導航不用再問一次
-  const addressMatch = t.match(/([\u4e00-\u9fff]{2,3}[市縣][\u4e00-\u9fff]{1,3}[區鄉鎮][^\s，。,、]{0,24}?(?:路|街|大道)(?:[一二三四五六七八九十\d]+段)?(?:\d+巷)?(?:\d+弄)?\d+號(?:之\d+)?(?:\d+樓)?)/);
+  const addressMatch = t.match(/([\u4e00-\u9fff]{2,3}[市縣][\u4e00-\u9fff]{1,3}[區鄉鎮][^\s，。,、]{0,24}?(?:路|街|大道)(?:[一二三四五六七八九十\d]+段)?(?:\d+巷)?(?:\d+弄)?\d+號(?:之\d+)?(?:\d+樓)?)/)
+    // 分開補路名門牌（先給台中市北屯區、再給太原路三段100號）也要抓，
+    // 之後與 area 合併成完整地址；只給路名沒門牌不算完整。
+    || t.match(/([\u4e00-\u9fff]{1,8}?(?:路|街|大道)(?:[一二三四五六七八九十\d]+段)?\s*(?:\d+巷)?\s*(?:\d+弄)?\s*\d+\s*號(?:之\d+)?(?:\d+樓)?)/);
   const timeMatch = t.match(
     /((?:今天|明天|後天|下週[一二三四五六日天]|週[一二三四五六日天])\s*(?:早上|上午|中午|下午|晚上|傍晚)?\s*(?:\d{1,2}\s*點(?:半|\d{1,2}分)?)?|(?:早上|上午|中午|下午|晚上|傍晚)\s*(?:\d{1,2}\s*點(?:半|\d{1,2}分)?)?|\d{1,2}\s*點(?:半|\d{1,2}分)?)/,
   );
   const preferredTime = timeMatch ? timeMatch[1].replace(/\s+/g, "") : "";
   const doorTypeMatch = t.match(/自動門|感應門|電動門|玻璃門|鐵捲門|車庫門|捲門/);
-  const symptomMatch = t.match(/感應不到|遙控器沒反應|門不開|門不關|門卡住|門異音|不開|不關|卡住|異音|沒反應/);
+  const symptomMatch = t.match(/夾到人|門掉下來|門失控|冒煙|漏電|感應不到|感應很慢|反應很慢|遙控器沒反應|遙控沒反應|門不開|門不關|開不起來|關不起來|無法開啟|無法關閉|門卡住|卡住|門異音|異音|一直開著|一直關不起來|不會動|沒反應|不開|不關/);
   // B2B 情境：公司/門市名稱（「公司：○○」「○○門市/藥局/醫院」等）
   const companyMatch =
     t.match(/([\u4e00-\u9fffA-Za-z0-9]{2,12}(?:股份有限公司|有限公司|公司|門市|藥局|醫院|銀行|飯店|便利商店|超商|診所|大樓|商場))/) ||
@@ -166,6 +169,13 @@ export function extractFixflowInfo(text) {
       contactName = leadName[1];
     }
   }
+  if (!contactName && !companyMatch) {
+    // 狀況後接姓名再接電話（例：門卡住 張柏芝 0912-123-456 …）
+    const beforePhone = t.match(/(?:^|[\s，。,、])([\u4e00-\u9fff]{2,4})[\s，。,、]+(?:09\d|0\d{1,2}-)/);
+    if (beforePhone && !nameStop.test(beforePhone[1]) && !/(市|縣|區|路|街|門|店|卡住|異音)$/.test(beforePhone[1])) {
+      contactName = beforePhone[1];
+    }
+  }
   return {
     phone: phoneMatch ? phoneMatch[0].replace(/[-\s]/g, "") : "",
     area: areaMatch ? areaMatch[1].replace(/\s+/g, "") : "",
@@ -178,20 +188,35 @@ export function extractFixflowInfo(text) {
   };
 }
 
+// 完整地址（2026-12-28 使用者定）：縣市區＋路名門牌才算齊，
+// 只給台中市北屯區這種區域仍追問完整地址；區域與路名門牌分開傳可合併。
+export function fixflowFullAddress(info = {}) {
+  const address = String(info.address || "").replace(/\s+/g, "");
+  const area = String(info.area || "").replace(/\s+/g, "");
+  const roadNo = /(?:路|街|大道)(?:[一二三四五六七八九十\d]+段)?(?:\d+巷)?(?:\d+弄)?\d+號/.test(address);
+  if (!roadNo) return "";
+  if (/[市縣].*[區鄉鎮]/.test(address)) return address;
+  if (area && /[市縣].*[區鄉鎮]/.test(area)) return area + address;
+  return "";
+}
+export function fixflowDisplayAddress(info = {}) {
+  return fixflowFullAddress(info) || info.address || info.area || "";
+}
+
 export function fixflowMissing(info, category = "") {
   const missing = [];
   if (category === "新機安裝" || category === "新裝估價" || category === "產品詢價") {
     // 新機安裝/詢價追問需求，不問故障狀況
     if (!info.doorType && !info.symptom) missing.push("需求（新裝/換機/想問的產品型號）");
-  } else if (!info.symptom && !info.doorType) {
-    // 門種或狀況知道一項就夠師傅判斷，不兩項都追問
-    missing.push("門的狀況（不開/不關/卡住/異音）");
-  } else if (!info.symptom && category !== "緊急") {
-    missing.push("門的狀況（不開/不關/卡住/異音）");
+  } else if (!info.symptom && category !== "保養維護") {
+    // 只說「維修」不算故障說明，要有具體狀況（門卡住/感應不到/異音/遙控沒反應等）
+    missing.push("故障問題簡易說明（門卡住/感應不到/異音/遙控沒反應）");
+  } else if (category === "保養維護" && !info.doorType && !info.symptom) {
+    missing.push("故障問題簡易說明（門卡住/感應不到/異音/遙控沒反應）");
   }
   // 住宅客戶給姓名即可，不強迫公司/門市名稱
   if (!info.company && !info.contactName) missing.push("公司/門市或聯絡人姓名");
-  if (!info.area && !info.address) missing.push("地點（所在區域）");
+  if (!fixflowFullAddress(info)) missing.push("地址（縣市區＋路名門牌）");
   if (!info.phone) missing.push("聯絡電話");
   if (!info.preferredTime) missing.push("方便聯絡的時間");
   return missing;
@@ -216,10 +241,10 @@ export function taipeiDateStamp(ts) {
 // 補充資料未齊只回短文字確認收到什麼＋還缺什麼，語氣像真人接單員。
 export function fixflowMissingShort(missing = []) {
   const map = [
-    [/門的狀況/, "門現在是什麼狀況"],
+    [/故障問題|門的狀況/, "故障問題簡易說明（例如門卡住、感應不到、異音、遙控沒反應）"],
     [/需求/, "想裝什麼樣的門"],
     [/公司|聯絡人/, "公司/門市名稱，或你的姓名"],
-    [/地點/, "地點"],
+    [/地址|地點/, "地址（縣市區＋路名門牌）"],
     [/電話/, "聯絡電話"],
     [/時間/, "方便聯絡的時間"],
   ];
@@ -232,7 +257,8 @@ export function fixflowReceivedLabels(prevInfo = {}, info = {}) {
   if (got("contactName")) labels.push(`${info.contactName}，名字`);
   if (got("company")) labels.push(info.company);
   if (got("phone")) labels.push("電話");
-  if (got("address") || got("area")) labels.push("地點");
+  if (fixflowFullAddress(info) && !fixflowFullAddress(prevInfo)) labels.push("地址");
+  else if (got("area")) labels.push("區域");
   if (got("preferredTime")) labels.push(info.preferredTime);
   if (got("symptom")) labels.push(info.symptom);
   if (got("doorType") && !info.symptom) labels.push(info.doorType);
@@ -322,7 +348,7 @@ export function fixflowOwnerText({ leadId, isNew, category, urgency, emergency, 
   if (info.contactName) lines.push(`聯絡人：${info.contactName}`);
   if (info.doorType || info.symptom) lines.push(`狀況：${[info.doorType, info.symptom].filter(Boolean).join(" ")}`);
   lines.push(`客戶訊息：${String(text || "").slice(0, 120)}`);
-  if (info.address || info.area) lines.push(`地點：${info.address || info.area}`);
+  if (info.address || info.area) lines.push(`地址：${fixflowDisplayAddress(info)}`);
   if (info.phone) lines.push(`電話：${info.phone}`);
   if (info.preferredTime) lines.push(`方便時間：${info.preferredTime}`);
   lines.push(missing.length ? `還缺：${missing.join("、")}` : "資料齊全，請確認後聯絡客戶。");
@@ -493,8 +519,9 @@ function quickItems(pairs) {
 export function fixflowQuickReply(missing = [], leadId = "") {
   const missingText = missing.join("、");
   let pairs;
-  if (missingText.includes("門的狀況")) {
-    pairs = [["🚪 門不開", "門不開"], ["👀 感應不到", "感應不到"], ["🧱 門卡住", "門卡住"], ["🔊 門異音", "門異音"]];
+  if (missingText.includes("故障問題") || missingText.includes("門的狀況")) {
+    pairs = [["🚪 門不開", "門不開"], ["🚪 門不關", "門不關"], ["👀 感應不到", "感應不到"],
+      ["🧱 門卡住", "門卡住"], ["🔊 門異音", "門異音"], ["🎮 遙控沒反應", "遙控沒反應"]];
   } else if (missingText.includes("方便聯絡的時間")) {
     pairs = [["🌅 明天上午方便", "明天上午方便"], ["🌇 明天下午方便", "明天下午方便"], ["☀️ 今天下午方便", "今天下午方便"], ["🌙 明天晚上方便", "明天晚上方便"]];
   } else if (missing.length > 0) {
@@ -562,10 +589,10 @@ export function fixflowCustomerCard({ leadId, isNew, category, urgency, emergenc
   }
   body.push(
     flexRow(info.company ? "公司/門市" : "聯絡人", info.company || info.contactName),
-    flexRow("地點", info.address || info.area),
+    flexRow("地址", fixflowDisplayAddress(info)),
     flexRow("電話", info.phone),
     flexRow("方便時間", info.preferredTime),
-    flexRow("門種/狀況", [info.doorType, info.symptom].filter(Boolean).join(" ")),
+    flexRow("故障說明", info.symptom || (category === "新機安裝" || category === "產品詢價" ? info.doorType : "")),
   );
   body.push({
     type: "text", wrap: true, size: "md", color: "#5A6B76", margin: "lg",
@@ -600,14 +627,17 @@ export function fixflowCustomerCard({ leadId, isNew, category, urgency, emergenc
 // 按鈕兩排避免手機寬度擠壓：第一排一鍵撥號（全寬大按鍵），
 // 第二排導航＋案件表並排，第三排已聯絡；沒電話/沒導航/沒案件表時自動收合。
 export function fixflowOwnerCard({ leadId, isNew, category, urgency, emergency, info, missing, text, photoCount = 0, sheetUrl = "", titleOverride = "", altTextOverride = "" }) {
-  const headerColor = emergency ? FIXFLOW_COLORS.mutedRed : titleOverride ? FIXFLOW_COLORS.navy : isNew ? FIXFLOW_COLORS.navy : FIXFLOW_COLORS.inkGreen;
-  const title = titleOverride || (emergency ? "🚨 緊急案件" : isNew ? "🔔 新案件" : "✅ 資料齊全");
+  // 老闆卡與客人卡區分（2026-12-28 使用者定）：老闆卡表頭一律深藍灰
+  // ＋「老闆通知」標示（緊急沉穩紅但仍有標示），客人訂單成立才是墨綠。
+  const headerColor = emergency ? FIXFLOW_COLORS.mutedRed : FIXFLOW_COLORS.navy;
+  const rawTitle = titleOverride || (emergency ? "🚨 緊急案件" : isNew ? "🔔 新案件" : "✅ 資料齊全");
+  const title = rawTitle.includes("老闆通知") ? rawTitle : `老闆通知・${rawTitle}`;
   const body = [
     { type: "text", text: categoryUrgencyText(category, urgency, emergency), size: "lg", weight: "bold", color: emergency ? FIXFLOW_COLORS.mutedRed : FIXFLOW_COLORS.slate, wrap: true },
   ];
   if (info.company || info.contactName) body.push(flexRow(info.company ? "公司/門市" : "聯絡人", info.company || info.contactName));
-  if (info.doorType || info.symptom) body.push(flexRow("狀況", [info.doorType, info.symptom].filter(Boolean).join(" ")));
-  if (info.address || info.area) body.push(flexRow("地點", info.address || info.area));
+  if (info.doorType || info.symptom) body.push(flexRow("故障說明", [info.doorType, info.symptom].filter(Boolean).join(" ")));
+  if (info.address || info.area) body.push(flexRow("地址", fixflowDisplayAddress(info)));
   if (info.preferredTime) body.push(flexRow("方便時間", info.preferredTime));
   if (info.phone) {
     body.push({ type: "text", text: `📞 ${info.phone}`, size: "xl", weight: "bold", color: "#1C2B33", margin: "lg" });
@@ -620,10 +650,10 @@ export function fixflowOwnerCard({ leadId, isNew, category, urgency, emergency, 
   const footerButtons = [];
   const customerTel = telUri(info.phone);
   if (customerTel) {
-    footerButtons.push({ type: "button", style: "primary", height: "md", color: FIXFLOW_COLORS.inkGreen,
+    footerButtons.push({ type: "button", style: "primary", height: "md", color: FIXFLOW_COLORS.navy,
       action: { type: "uri", label: "📞 一鍵撥號", uri: customerTel } });
   }
-  const navQuery = info.address || [info.company || info.contactName, info.area].filter(Boolean).join(" ");
+  const navQuery = fixflowFullAddress(info) || [info.company || info.contactName, fixflowDisplayAddress(info)].filter(Boolean).join(" ");
   const sheet = validSheetUrl(sheetUrl);
   const secondRow = [];
   if (navQuery) {
@@ -1862,7 +1892,7 @@ export function fixflowRuleSummary(c) {
   const cond = [info.doorType, info.symptom].filter(Boolean).join(" ");
   if (cond) bits.push(cond);
   if (info.company || info.contactName) bits.push(info.company || info.contactName);
-  if (info.address || info.area) bits.push(info.address || info.area);
+  if (info.address || info.area) bits.push(fixflowDisplayAddress(info));
   if (info.phone) bits.push(`電話 ${info.phone}`);
   if (info.preferredTime) bits.push(`方便時間 ${info.preferredTime}`);
   if ((c.photoCount || 0) > 0) bits.push(`照片 ${c.photoCount} 張`);
@@ -2272,7 +2302,7 @@ export function fixflowCasesPage(cases, { status = "", q = "", token = "" } = {}
     if (status && c.status !== status) return false;
     if (q) {
       const hay = [c.leadId, c.category, c.summary, c.info && c.info.company,
-        c.info && c.info.phone, c.info && c.info.area].join(" ");
+        c.info && c.info.phone, c.info && c.info.area, c.info && c.info.address].join(" ");
       if (!hay.includes(q)) return false;
     }
     return true;
@@ -2294,7 +2324,7 @@ export function fixflowCasesPage(cases, { status = "", q = "", token = "" } = {}
       <div class="cat">${escapeHtml(c.category || "")}${c.emergency && c.category !== "緊急" ? "　🚨緊急" : !c.emergency && c.urgency === "high" ? "　🔴急" : ""}　<span class="time">${escapeHtml(taipeiTimeText(c.createdAt))}</span></div>
       <p class="summary">${escapeHtml(c.summary || fixflowRuleSummary(c))}</p>
       ${info.company ? `<div class="line">🏢 ${escapeHtml(info.company)}</div>` : ""}
-      ${info.area ? `<div class="line">📍 ${escapeHtml(info.area)}</div>` : ""}
+      ${(info.address || info.area) ? `<div class="line">📍 ${escapeHtml(fixflowDisplayAddress(info))}</div>` : ""}
       ${info.preferredTime ? `<div class="line">🕐 ${escapeHtml(info.preferredTime)}</div>` : ""}
       ${(c.photoCount || 0) > 0 ? `<div class="line">📷 照片 ${c.photoCount} 張（在 LINE 對話裡）</div>` : ""}
       ${tel ? `<a class="call" href="${tel}">📞 ${escapeHtml(info.phone)}</a>` : ""}
@@ -2680,7 +2710,7 @@ export async function handleRequest(request, env, fetchImpl = fetch, ctx = null)
   const path = url.pathname;
 
   if (path === "/health" && request.method === "GET") {
-    return jsonResponse({ ok: true, fixflow: "demo-autodoor-ownergroup2-2026-12-28" });
+    return jsonResponse({ ok: true, fixflow: "demo-autodoor-address-2026-12-28" });
   }
 
   // 簡易排除步驟圖公開供圖（LINE 圖片訊息抓取，無個資不需授權）
