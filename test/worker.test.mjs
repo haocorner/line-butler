@@ -1,7 +1,7 @@
 import { test } from "node:test";
 import assert from "node:assert/strict";
 import { createHmac } from "node:crypto";
-import { verifySignature, shouldAccept, handleRequest, handleScheduled, fixflowReminderDue, taipeiParts } from "../worker.js";
+import { verifySignature, shouldAccept, handleRequest, handleScheduled, fixflowReminderDue, taipeiParts, resolveOwnerTargets } from "../worker.js";
 
 const SECRET = "test-channel-secret";
 const QUEUE_TOKEN = "test-queue-token";
@@ -160,7 +160,7 @@ test("/push：需 Bearer，呼叫 LINE push API 並回傳結果", async () => {
 test("/health：免授權回 ok，不洩漏設定", async () => {
   const res = await handleRequest(new Request("https://w/health"), mockEnv(mockKV()));
   assert.equal(res.status, 200);
-  assert.deepEqual(await res.json(), { ok: true, fixflow: "demo-autodoor-human-2026-12-28" });
+  assert.deepEqual(await res.json(), { ok: true, fixflow: "demo-autodoor-ownergroup2-2026-12-28" });
 });
 
 test("/queue：沒訊息時不呼叫 KV list（省免費額度）；ack 不撤旗標、旗標夠舊才撤", async () => {
@@ -1787,4 +1787,61 @@ test("專業配色：深藍灰表頭、墨綠成立、沉穩紅緊急，簡易�
   assert.equal(ts.contents.header.backgroundColor, FIXFLOW_COLORS.navy);
   assert.ok(!JSON.stringify([newCard, doneCard, owner, ts]).includes("#6A1B9A"));
   assert.ok(!JSON.stringify([newCard, doneCard, owner, ts]).includes("#06C755"));
+});
+
+test("老闆群組：綁定→推卡到群組→群組點已聯絡→模式切換→解綁", async () => {
+  const kv = mockKV();
+  const env = mockEnv(kv);
+  kv.store.set("fixflow:owner", "Uowner");
+  const groupEvent = (text, id, mention = true) => ({
+    type: "message", replyToken: `rt-${id}`, timestamp: 1797660000000,
+    source: { type: "group", groupId: "Cgroup1", userId: "Uowner" },
+    message: { type: "text", id, text,
+      ...(mention ? { mention: { mentionees: [{ isSelf: true, type: "user" }] } } : {}) },
+  });
+  const pushTos = (calls) => calls.filter((c) => c.url.includes("/message/push"))
+    .map((c) => JSON.parse(c.opts.body).to);
+  // 一般群聊（沒 @）不觸發
+  let r = await postWebhook(env, [groupEvent("自動門壞了", "g0", false)]);
+  assert.equal(r.body.accepted, 0);
+  // 綁定
+  r = await postWebhook(env, [groupEvent("@大拇哥管家 綁定老闆群組", "g1")]);
+  assert.equal(r.body.accepted, 1);
+  assert.equal(kv.store.get("fixflow:ownerGroup"), "Cgroup1");
+  assert.ok(r.calls.some((c) => c.url.includes("/message/reply")
+    && c.opts.body.includes("老闆群組綁定好了")));
+  // 新案件推卡到群組（預設只推群組）
+  r = await postWebhook(env, [textEvent({ id: "g2", text: "自動門門不開想預約維修" })]);
+  assert.deepEqual(pushTos(r.calls), ["Cgroup1"]);
+  const leadId = [...kv.store.keys()].find((k) => k.startsWith("fixflow:case:")).slice(13);
+  // 最省混合：資料齊全只推老闆個人
+  r = await postWebhook(env, [textEvent({ id: "g2b", text: "泰山門市 台中市北屯區 0912-345-678 明天下午方便" })]);
+  assert.deepEqual(pushTos(r.calls), ["Uowner"]);
+  // 各階段目標單元斷言
+  const cfg = { ownerId: "Uowner", groupId: "Cgroup1", mode: "mixed" };
+  assert.deepEqual(resolveOwnerTargets({ ...cfg, stage: "new" }).map((t) => t.kind), ["group"]);
+  assert.deepEqual(resolveOwnerTargets({ ...cfg, stage: "emergency" }).map((t) => t.kind), ["group"]);
+  assert.deepEqual(resolveOwnerTargets({ ...cfg, stage: "complete" }).map((t) => t.kind), ["personal"]);
+  assert.deepEqual(resolveOwnerTargets({ ...cfg, stage: "reminder" }).map((t) => t.kind), ["personal"]);
+  assert.deepEqual(resolveOwnerTargets({ ...cfg, stage: "daily" }).map((t) => t.kind), ["personal"]);
+  assert.deepEqual(resolveOwnerTargets({ ownerId: "Uowner", groupId: "Cgroup1", mode: "", stage: "new" }).map((t) => t.kind), ["group"]);
+  // 群組點已聯絡
+  r = await postWebhook(env, [{
+    type: "postback", replyToken: "rt-g3", timestamp: 1797660000000,
+    source: { type: "group", groupId: "Cgroup1", userId: "Utech" },
+    postback: { data: `action=fixflow_contacted&id=${leadId}&customer=U123` },
+  }]);
+  assert.equal(JSON.parse(kv.store.get(`fixflow:case:${leadId}`)).status, "已聯絡");
+  assert.ok(r.calls.some((c) => c.url.includes("/message/reply")
+    && c.opts.body.includes("已標記案件")));
+  // 模式兩者
+  await postWebhook(env, [groupEvent("@大拇哥管家 老闆通知模式 兩者", "g4")]);
+  assert.equal(kv.store.get("fixflow:ownerMode"), "both");
+  const ev2 = textEvent({ id: "g5", text: "想新機安裝自動門，請估價" });
+  ev2.source.userId = "Ucustomer2";
+  r = await postWebhook(env, [ev2]);
+  assert.deepEqual(pushTos(r.calls).sort(), ["Cgroup1", "Uowner"]);
+  // 解綁
+  await postWebhook(env, [groupEvent("@大拇哥管家 解綁老闆群組", "g6")]);
+  assert.equal(kv.store.has("fixflow:ownerGroup"), false);
 });
