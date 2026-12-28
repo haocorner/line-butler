@@ -160,7 +160,7 @@ test("/push：需 Bearer，呼叫 LINE push API 並回傳結果", async () => {
 test("/health：免授權回 ok，不洩漏設定", async () => {
   const res = await handleRequest(new Request("https://w/health"), mockEnv(mockKV()));
   assert.equal(res.status, 200);
-  assert.deepEqual(await res.json(), { ok: true, fixflow: "demo-autodoor-menu3-2026-12-28" });
+  assert.deepEqual(await res.json(), { ok: true, fixflow: "demo-autodoor-human-2026-12-28" });
 });
 
 test("/queue：沒訊息時不呼叫 KV list（省免費額度）；ack 不撤旗標、旗標夠舊才撤", async () => {
@@ -326,11 +326,14 @@ test("FixFlow 新案件：秒回追問缺資訊、建案進佇列、案件編號
     textEvent({ text: "自動門感應不到人，門不開，想預約維修", id: "ff1" }),
   ]);
   assert.equal(body.accepted, 1);
-  const replyMsg = JSON.parse(calls[0].opts.body).messages[0];
+  const msgs = JSON.parse(calls[0].opts.body).messages;
+  assert.equal(msgs[0].type, "text");
+  assert.match(msgs[0].text, /我先幫你登記/);
+  const replyMsg = msgs[1];
   assert.equal(replyMsg.type, "flex");
   const reply = replyMsg.altText;
   assert.match(reply, /FF-\d{8}-001/);
-  assert.match(reply, /公司或門市名稱/);
+  assert.match(reply, /公司\/門市名稱，或你的姓名/);
   assert.match(reply, /地點/);
   assert.match(reply, /聯絡電話/);
   assert.match(reply, /不亂報/);
@@ -338,7 +341,7 @@ test("FixFlow 新案件：秒回追問缺資訊、建案進佇列、案件編號
   assert.equal(rec.type, "fixflow");
   assert.equal(rec.fixflow.isNew, true);
   assert.equal(rec.fixflow.category, "自動門維修");
-  assert.deepEqual(rec.fixflow.missing, ["公司或門市名稱", "地點（所在區域）", "聯絡電話", "方便聯絡的時間"]);
+  assert.deepEqual(rec.fixflow.missing, ["公司/門市或聯絡人姓名", "地點（所在區域）", "聯絡電話", "方便聯絡的時間"]);
   assert.equal(rec.fixflow.doorType, "自動門");
   assert.match(rec.fixflow.symptom, /感應不到|門不開/);
 });
@@ -351,8 +354,8 @@ test("FixFlow 補充併案：補區域電話時間併同一案不重複建案；
     textEvent({ text: "泰山門市 台中市西屯區 0912345678 明天下午方便", id: "ff2b" }),
   ]);
   const reply2 = JSON.parse(r2.calls[0].opts.body).messages[0].altText;
-  assert.match(reply2, /併入案件 FF-\d{8}-001/);
-  assert.match(reply2, /資料齊了/);
+  assert.match(reply2, /訂單成立/);
+  assert.match(reply2, /FF-\d{8}-001/);
   const recs = queueRecords(kv);
   assert.equal(recs.length, 2);
   assert.equal(recs[1].fixflow.leadId, recs[0].fixflow.leadId);
@@ -369,9 +372,11 @@ test("FixFlow 緊急：夾到人秒回安全提醒並標記緊急", async () => 
   const { calls } = await postWebhook(mockEnv(kv), [
     textEvent({ text: "自動門夾到人了", id: "ff3" }),
   ]);
-  const replyMsg = JSON.parse(calls[0].opts.body).messages[0];
+  const msgs = JSON.parse(calls[0].opts.body).messages;
+  assert.equal(msgs[0].type, "text");
+  const replyMsg = msgs[1];
   assert.equal(replyMsg.type, "flex");
-  const reply = replyMsg.altText;
+  const reply = msgs[0].text + replyMsg.altText;
   assert.match(reply, /緊急/);
   assert.match(reply, /切掉門的電源/);
   assert.match(reply, /119/);
@@ -412,20 +417,21 @@ test("FixFlow 邊界：群組維修訊息不走接單；/queue 不列內部 key�
   }), env);
   assert.equal((await close.json()).ok, true);
   const r = await postWebhook(env, [textEvent({ text: "鐵捲門門異音", id: "ff5b" })]);
-  assert.match(JSON.parse(r.calls[0].opts.body).messages[0].altText, /FF-\d{8}-002/);
+  assert.match(JSON.parse(r.calls[0].opts.body).messages[1].altText, /FF-\d{8}-002/);
 });
 
 test("FixFlow 實測情境：先傳「維修」再傳完整維修訊息，兩則都有秒回、併同一案", async () => {
   const kv = mockKV();
   const env = mockEnv(kv);
   const r1 = await postWebhook(env, [textEvent({ text: "維修", id: "ff6a" })]);
-  assert.match(JSON.parse(r1.calls[0].opts.body).messages[0].altText, /FF-\d{8}-001/);
+  assert.match(JSON.parse(r1.calls[0].opts.body).messages[1].altText, /FF-\d{8}-001/);
   const r2 = await postWebhook(env, [
     textEvent({ text: "自動門感應不到人，門不開，想預約維修", id: "ff6b" }),
   ]);
-  const reply2 = JSON.parse(r2.calls[0].opts.body).messages[0].altText;
-  assert.match(reply2, /併入案件 FF-\d{8}-001/);
-  assert.match(reply2, /公司或門市名稱/);
+  const reply2msg = JSON.parse(r2.calls[0].opts.body).messages[0];
+  assert.equal(reply2msg.type, "text"); // 補充未齊只回文字，不重複卡片
+  assert.match(reply2msg.text, /收到了/);
+  assert.match(reply2msg.text, /姓名/);
   const auth = { headers: { Authorization: `Bearer ${QUEUE_TOKEN}` } };
   const list = await (await handleRequest(new Request("https://w/queue", auth), env)).json();
   assert.equal(list.count, 2);
@@ -474,7 +480,7 @@ test("秒回失敗重試：帶快速回覆被拒時退回純文字再送", async
   const res = await handleRequest(req, env, fetchImpl);
   assert.equal(res.status, 200);
   assert.equal(calls.length, 2);
-  assert.ok(calls[0].messages[0].quickReply);
+  assert.ok(calls[0].messages[1].quickReply);
   assert.equal(calls[1].messages[0].quickReply, undefined);
   assert.match(calls[1].messages[0].text, /FF-\d{8}-001/);
 });
@@ -643,7 +649,7 @@ test("/fixflow/diag：需授權，回最近投遞狀態且不含 token", async (
 });
 
 // ---------- FixFlow 介面：卡片＋情境按鈕＋老闆通知卡 ----------
-import { fixflowCustomerCard, fixflowOwnerCard, fixflowQuickReply, telUri } from "../worker.js";
+import { fixflowCustomerCard, fixflowOwnerCard, fixflowQuickReply, telUri, fixflowTroubleshootCard, FIXFLOW_COLORS } from "../worker.js";
 
 function flexTexts(node, out = []) {
   if (!node || typeof node !== "object") return out;
@@ -669,12 +675,12 @@ test("介面：客戶卡片編號大字、缺項清單、打給店家/傳照片�
     leadId: "FF-20261228-003", isNew: true, category: "自動門維修", urgency: "high",
     emergency: false, safety: "",
     info: { company: "", area: "台中市北屯區", phone: "", preferredTime: "", doorType: "自動門", symptom: "門卡住" },
-    missing: ["公司或門市名稱", "聯絡電話", "方便聯絡的時間"],
+    missing: ["公司/門市或聯絡人姓名", "聯絡電話", "方便聯絡的時間"],
     shopPhone: "04-2291-1234",
   });
   assert.equal(card.type, "flex");
   assert.match(card.altText, /FF-20261228-003/);
-  assert.match(card.altText, /公司或門市名稱/);
+  assert.match(card.altText, /姓名/);
   const texts = flexTexts(card.contents);
   assert.ok(texts.includes("FF-20261228-003"));
   assert.ok(texts.some((t) => t.includes("台中市北屯區")));
@@ -716,7 +722,7 @@ test("介面：情境按鈕依缺項切換；FixFlow 秒回帶情境按鈕、管
   const kv = mockKV();
   const env = mockEnv(kv);
   const r1 = await postWebhook(env, [textEvent({ text: "自動門門卡住", id: "ui1" })]);
-  const msg = JSON.parse(r1.calls[0].opts.body).messages[0];
+  const msg = JSON.parse(r1.calls[0].opts.body).messages[1];
   assert.equal(msg.type, "flex");
   assert.ok(msg.quickReply.items.length >= 3);
   assert.ok(msg.quickReply.items.every((i) => !["提醒", "清單", "查詢", "說明"].includes(i.action.label)));
@@ -847,7 +853,7 @@ test("介面：Flex 被拒退純文字（客戶 reply 與老闆 push）", async 
   const fetchImpl = async (url, opts) => {
     const payload = JSON.parse(opts.body);
     calls.push({ url, payload });
-    if (payload.messages[0].type === "flex") {
+    if (payload.messages.some((m) => m.type === "flex")) {
       return new Response(JSON.stringify({ message: "Invalid flex message" }), { status: 400 });
     }
     return new Response("{}", { status: 200 });
@@ -976,12 +982,12 @@ test("路由原則：未結案件中補充資料/一般短句都併案回案件�
   const card2 = JSON.parse(r2.calls[0].opts.body).messages[0];
   assert.equal(card2.type, "flex");
   assert.match(card2.altText, new RegExp(leadId));
-  assert.match(card2.altText, /資料齊了/);
+  assert.match(card2.altText, /訂單成立/);
   assert.equal(queueRecords(kv)[1].fixflow.leadId, leadId);
   // 一般短句也併案、不跳回管家
   const r3 = await postWebhook(env, [textEvent({ text: "好，謝謝你喔，麻煩盡快", id: "rt3" })]);
   const card3 = JSON.parse(r3.calls[0].opts.body).messages[0];
-  assert.equal(card3.type, "flex");
+  assert.equal(card3.type, "text"); // 已成立後短句只回文字，不重複卡片
   assert.equal(queueRecords(kv)[2].fixflow.leadId, leadId);
   // 明確管家指令回管家
   const r4 = await postWebhook(env, [textEvent({ text: "查清單", id: "rt4" })]);
@@ -1003,7 +1009,7 @@ test("路由原則：open 遺失時強補充從佇列最近案件找回併案；
   const card = JSON.parse(r.calls[0].opts.body).messages[0];
   assert.equal(card.type, "flex");
   assert.match(card.altText, new RegExp(leadId));
-  assert.match(card.altText, /資料齊了/);
+  assert.match(card.altText, /訂單成立/);
   // 結案後傳維修關鍵字開新案
   await kv.delete("fixflow:open:U123");
   const r2 = await postWebhook(env, [textEvent({ text: "自動門感應不到人", id: "rt8" })]);
@@ -1286,7 +1292,7 @@ test("圖文選單：六格動作正確（新機安裝合併詢價估價、簡�
   // 新機安裝追問需求與聯絡資料，不問故障狀況
   const installMissing = fixflowMissing({ doorType: "自動門" }, "新機安裝");
   assert.ok(!installMissing.join("、").includes("門的狀況"));
-  assert.ok(installMissing.join("、").includes("公司或門市名稱"));
+  assert.ok(installMissing.join("、").includes("聯絡人姓名"));
   // 保養/詢價/估價關鍵字仍建案不消失
   assert.ok(isFixflowText("保養"));
   assert.ok(isFixflowText("自動門保養"));
@@ -1695,4 +1701,90 @@ test("簡易排除附圖：Worker 供圖端點回 PNG、圖失敗退文字卡", 
   assert.equal(bodies[1].messages.length, 1);
   assert.equal(bodies[1].messages[0].type, "flex");
   assert.ok(JSON.stringify(bodies[1]).includes("還是不行，登記維修"));
+});
+
+test("人性化回覆：截圖序列卡片只出現新案與訂單成立，補充文字提醒、謝謝短回、新意圖另開案", async () => {
+  const kv = mockKV();
+  kv.store.set("fixflow:owner", "U-owner");
+  const env = mockEnv(kv);
+  const seq = [
+    "簡易排除後還是不行，想登記自動門維修",
+    "張柏芝 0912-123-456 台中市北屯區太原路三段100號",
+    "門卡住",
+    "明天上午方便",
+    "謝謝",
+    "想新機安裝自動門，請估價",
+  ];
+  const replies = [];
+  let flexCount = 0;
+  for (let i = 0; i < seq.length; i++) {
+    const r = await postWebhook(env, [textEvent({ text: seq[i], id: "human" + i })]);
+    const replyCall = r.calls.find((c) => c.url.includes("/reply"));
+    const msgs = JSON.parse(replyCall.opts.body).messages;
+    replies.push(msgs);
+    flexCount += msgs.filter((m) => m.type === "flex").length;
+  }
+  // 新案文字+卡、補充兩次短文字、齊全訂單成立卡、謝謝短回、新意圖新案卡
+  assert.equal(replies[0][0].type, "text");
+  assert.match(replies[0][0].text, /我先幫你登記/);
+  assert.equal(replies[0][1].type, "flex");
+  assert.equal(replies[1].length, 1);
+  assert.equal(replies[1][0].type, "text");
+  assert.match(replies[1][0].text, /張柏芝.*電話.*地點.*收到了/);
+  assert.match(replies[1][0].text, /門現在是什麼狀況/);
+  assert.equal(replies[2][0].type, "text");
+  assert.match(replies[2][0].text, /門卡住收到了/);
+  assert.match(replies[2][0].text, /方便聯絡的時間/);
+  assert.equal(replies[3][0].type, "flex");
+  assert.match(replies[3][0].altText, /訂單成立/);
+  assert.equal(replies[4][0].type, "text");
+  assert.match(replies[4][0].text, /不客氣/);
+  assert.equal(replies[5][1].type, "flex"); // 舊案已成立，新需求另外開案
+  assert.equal(flexCount, 3); // 新案卡＋訂單成立卡＋新意圖新案卡，補充不洗版
+  const recs = queueRecords(kv).filter((x) => x.type === "fixflow");
+  assert.equal(recs[1].fixflow.contactName, "張柏芝");
+  assert.equal(recs[1].fixflow.phone, "0912123456");
+  assert.equal(recs[1].fixflow.address, "台中市北屯區太原路三段100號");
+  assert.deepEqual(recs[3].fixflow.missing, []);
+  assert.equal(recs[3].fixflow.replyMode, "complete-card");
+  assert.equal(recs[recs.length - 1].fixflow.category, "新機安裝");
+  assert.equal(recs[recs.length - 1].fixflow.isNew, true);
+  assert.notEqual(recs[recs.length - 1].fixflow.leadId, recs[0].fixflow.leadId);
+});
+
+test("人性化回覆：未齊全時新意圖先確認，另外登記開新案、併入不改分類", async () => {
+  const kv = mockKV();
+  const env = mockEnv(kv);
+  await postWebhook(env, [textEvent({ text: "自動門門卡住", id: "intent1" })]);
+  const r = await postWebhook(env, [textEvent({ text: "想新機安裝自動門，請估價", id: "intent2" })]);
+  const msg = JSON.parse(r.calls[0].opts.body).messages[0];
+  assert.equal(msg.type, "text");
+  assert.match(msg.text, /另外登記新機安裝嗎/);
+  assert.ok(msg.quickReply.items.some((i) => i.action.label.includes("另外登記")));
+  assert.equal(queueRecords(kv).filter((x) => x.type === "fixflow").length, 1); // 未確認不建案不改分類
+  const r2 = await postWebhook(env, [textEvent({ text: "併入這件", id: "intent3" })]);
+  assert.equal(JSON.parse(r2.calls[0].opts.body).messages[0].type, "text");
+  const recs = queueRecords(kv).filter((x) => x.type === "fixflow");
+  assert.equal(recs[recs.length - 1].fixflow.category, "自動門維修");
+});
+
+test("專業配色：深藍灰表頭、墨綠成立、沉穩紅緊急，簡易排除不用紫色", () => {
+  const info = { company: "", contactName: "張柏芝", area: "台中市北屯區", address: "", phone: "0912123456",
+    preferredTime: "明天上午", doorType: "自動門", symptom: "門卡住" };
+  const newCard = fixflowCustomerCard({ leadId: "FF-1", isNew: true, category: "自動門維修",
+    urgency: "high", emergency: false, safety: "", info, missing: ["方便聯絡的時間"], shopPhone: "04-2291-1234" });
+  assert.equal(newCard.contents.header.backgroundColor, FIXFLOW_COLORS.navy);
+  const doneCard = fixflowCustomerCard({ leadId: "FF-1", isNew: false, category: "自動門維修",
+    urgency: "high", emergency: false, safety: "", info, missing: [], shopPhone: "04-2291-1234" });
+  assert.equal(doneCard.contents.header.backgroundColor, FIXFLOW_COLORS.inkGreen);
+  const emCard = fixflowCustomerCard({ leadId: "FF-1", isNew: true, category: "緊急",
+    urgency: "high", emergency: true, safety: "切電源", info, missing: [], shopPhone: "" });
+  assert.equal(emCard.contents.header.backgroundColor, FIXFLOW_COLORS.mutedRed);
+  const owner = fixflowOwnerCard({ leadId: "FF-1", isNew: true, category: "自動門維修",
+    urgency: "high", emergency: false, info, missing: [], text: "門卡住" });
+  assert.equal(owner.contents.header.backgroundColor, FIXFLOW_COLORS.navy);
+  const ts = fixflowTroubleshootCard("04-2291-1234");
+  assert.equal(ts.contents.header.backgroundColor, FIXFLOW_COLORS.navy);
+  assert.ok(!JSON.stringify([newCard, doneCard, owner, ts]).includes("#6A1B9A"));
+  assert.ok(!JSON.stringify([newCard, doneCard, owner, ts]).includes("#06C755"));
 });
