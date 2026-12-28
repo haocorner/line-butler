@@ -160,7 +160,7 @@ test("/push：需 Bearer，呼叫 LINE push API 並回傳結果", async () => {
 test("/health：免授權回 ok，不洩漏設定", async () => {
   const res = await handleRequest(new Request("https://w/health"), mockEnv(mockKV()));
   assert.equal(res.status, 200);
-  assert.deepEqual(await res.json(), { ok: true, fixflow: "module-2026-12-28" });
+  assert.deepEqual(await res.json(), { ok: true, fixflow: "module-shopconfig-2026-12-28" });
 });
 
 test("/queue：沒訊息時不呼叫 KV list（省免費額度）；ack 不撤旗標、旗標夠舊才撤", async () => {
@@ -1268,13 +1268,16 @@ test("圖文選單：六格動作正確（新機安裝合併詢價估價、簡�
     assert.equal(classifyFixflow(menu.areas[i].action.text).category, category);
   }
   assert.equal(classifyFixflow(menu.areas[4].action.text).emergency, true);
-  // 公司介紹：URI 開官網產品介紹頁，預設示範連結、可換設定
+  // 公司介紹：未設定官網不連示範站（改訊息提示），設定後 URI 開產品頁
   assert.deepEqual(menu.areas[2].action,
-    { type: "uri", label: "公司介紹", uri: "https://m.auto-door.com.tw/shop.php" });
+    { type: "message", label: "公司介紹", text: "公司介紹" });
   assert.equal(fixflowRichMenu("04-2291-1234", "https://example.com/about").areas[2].action.uri,
     "https://example.com/about");
-  assert.equal(fixflowRichMenu("04-2291-1234", "http://insecure.example").areas[2].action.uri,
-    "https://m.auto-door.com.tw/shop.php");
+  assert.equal(fixflowRichMenu("04-2291-1234", "http://insecure.example").areas[2].action.type,
+    "message");
+  // 未設定電話：聯絡格改訊息提示，不撥示範號碼
+  assert.deepEqual(fixflowRichMenu("").areas[5].action,
+    { type: "message", label: "聯絡", text: "聯絡店家" });
   // 簡易排除：postback 回基礎判斷卡，不建案；卡片含五種狀況＋安全提醒＋登記維修鈕
   assert.deepEqual(menu.areas[3].action,
     { type: "postback", label: "簡易排除", data: "action=fixflow_troubleshoot", displayText: "簡易排除" });
@@ -1332,13 +1335,13 @@ test("圖文選單端點：授權＋建選單→上傳圖→設預設→查詢�
   assert.equal(ok.status, 200);
   assert.deepEqual(await ok.json(), {
     ok: true, richMenuId: "richmenu-test-1",
-    websiteUrl: "https://m.auto-door.com.tw/shop.php", deletedOldRichMenuId: "richmenu-old-0",
+    websiteUrl: "", deletedOldRichMenuId: "richmenu-old-0",
   });
   assert.ok(calls.some((c) => c.opts.method === "DELETE" &&
     c.url.endsWith("/v2/bot/richmenu/richmenu-old-0")), "舊選單應被清理");
   const createBody = JSON.parse(calls.find((c) =>
     c.url.endsWith("/v2/bot/richmenu") && c.opts.method === "POST").opts.body);
-  assert.equal(createBody.areas[2].action.uri, "https://m.auto-door.com.tw/shop.php");
+  assert.equal(createBody.areas[2].action.type, "message"); // 未設定官網不連示範站
   assert.ok(calls.some((c) => c.url.includes("api-data.line.me") && c.url.includes("/content")));
   assert.ok(calls.some((c) => c.url.endsWith("/v2/bot/user/all/richmenu/richmenu-test-1")));
   assert.equal(kv.store.get("fixflow:richMenuId"), "richmenu-test-1");
@@ -1347,7 +1350,7 @@ test("圖文選單端點：授權＋建選單→上傳圖→設預設→查詢�
   }), env, fetchImpl);
   const statusBody = await status.json();
   assert.equal(statusBody.defaultRichMenuId, "richmenu-test-1");
-  assert.equal(statusBody.websiteUrl, "https://m.auto-door.com.tw/shop.php");
+  assert.equal(statusBody.websiteUrl, "");
   // 官網連結可換設定（只收 https），換後存 KV 供下次建選單使用
   const setWeb = await handleRequest(new Request("https://worker.example/fixflow/website", {
     method: "POST", headers: { Authorization: `Bearer ${QUEUE_TOKEN}` },
@@ -1957,7 +1960,7 @@ test("模組化：老闆綁定碼、歡迎訊息、位置併案、狀態總覽�
   // 狀態總覽不含秘密
   const st = await (await handleRequest(new Request("https://w/fixflow/status", auth), env)).json();
   assert.equal(st.ownerBound, true);
-  assert.equal(st.module.version, "module-2026-12-28");
+  assert.equal(st.module.version, "module-shopconfig-2026-12-28");
   assert.doesNotMatch(JSON.stringify(st), new RegExp(QUEUE_TOKEN));
   // 案件頁安全標頭
   kv.store.set("fixflow:casesToken", "tok123");
@@ -1997,4 +2000,62 @@ test("案件統整：統計/篩選/逾期/表格/CSV/頁內改狀態", async () 
     { method: "POST", body: form }), env);
   assert.equal(upd.status, 303);
   assert.equal(JSON.parse(kv.store.get("fixflow:case:FF-1")).status, "已聯絡");
+});
+
+test("SHOP_CONFIG：換行業只改設定、未設定電話官網不顯示示範值、端點覆蓋", async () => {
+  const { configureShop, resetShopConfig, classifyFixflow, isFixflowText,
+    fixflowRichMenu, fixflowTroubleshootCard, shopConfigWarnings, extractFixflowInfo } =
+    await import("../worker.js");
+  try {
+    // 預設自動門、店家資訊留空＋警告
+    resetShopConfig();
+    assert.ok(shopConfigWarnings().some((w) => w.includes("shopPhone")));
+    assert.equal(fixflowRichMenu("").areas[5].action.type, "message");
+    // 冷氣範例設定覆蓋：關鍵字/分類/症狀/選單/簡易排除全換
+    configureShop({
+      industry: "冷氣", productName: "冷氣",
+      shop: { name: "範例冷氣行", phone: "04-2000-0000", websiteProductUrl: "https://example.com/ac" },
+      keywords: ["冷氣", "不冷", "漏水", "維修", "保養", "安裝"],
+      categories: [
+        { name: "冷氣安裝", patterns: ["安裝", "估價"], askNeed: true },
+        { name: "保養維護", patterns: ["保養", "清洗"], askFault: true },
+      ],
+      defaultCategory: "冷氣維修", urgentPatterns: ["不冷", "漏水"],
+      productTypes: ["分離式冷氣", "窗型冷氣"],
+      symptoms: ["不冷", "漏水", "異音", "不運轉"],
+      menu: { name: "冷氣選單", chatBarText: "冷氣服務", cells: [
+        { label: "維修", action: "message", text: "冷氣不冷想預約維修" },
+        { label: "安裝", action: "message", text: "想安裝冷氣，請估價" },
+        { label: "公司介紹", action: "website" },
+        { label: "簡易排除", action: "troubleshoot" },
+        { label: "緊急", action: "message", text: "冷氣緊急狀況" },
+        { label: "聯絡", action: "phone" } ] },
+      troubleshoot: { sections: [["🌡️ 不冷", "先清濾網、確認溫度設定。"]],
+        safety: "🚨 冒煙漏電先關電源，有人受傷打 119。",
+        registerText: "簡易排除後還是不行，想登記冷氣維修" },
+      emergency: { genericText: "緊急狀況", genericSafety: "先關電源；有人受傷打 119。" },
+    });
+    assert.ok(isFixflowText("冷氣不冷"));
+    assert.equal(classifyFixflow("冷氣不冷").category, "冷氣維修");
+    assert.equal(classifyFixflow("想安裝冷氣").category, "冷氣安裝");
+    assert.equal(extractFixflowInfo("分離式冷氣漏水").symptom, "漏水");
+    const menu = fixflowRichMenu();
+    assert.equal(menu.chatBarText, "冷氣服務");
+    assert.equal(menu.areas[2].action.uri, "https://example.com/ac");
+    assert.equal(menu.areas[5].action.uri, "tel:+886420000000");
+    assert.match(JSON.stringify(fixflowTroubleshootCard()), /先清濾網/);
+    assert.deepEqual(shopConfigWarnings(), []);
+  } finally { resetShopConfig(); }
+  // 端點：POST 覆蓋存 KV、GET 回設定與警告、無授權 401
+  const kv = mockKV(); const env = mockEnv(kv);
+  assert.equal((await handleRequest(new Request("https://w/fixflow/shop-config"), env)).status, 401);
+  const auth = { Authorization: `Bearer ${QUEUE_TOKEN}`, "Content-Type": "application/json" };
+  const post = await handleRequest(new Request("https://w/fixflow/shop-config",
+    { method: "POST", headers: auth, body: JSON.stringify({ shop: { name: "測試店" }, apiKey: "should-strip" }) }), env);
+  assert.equal(post.status, 200);
+  const body = await post.json();
+  assert.equal(body.config.shop.name, "測試店");
+  assert.equal(body.config.apiKey, undefined);
+  assert.ok(body.warnings.some((w) => w.includes("shopPhone")));
+  resetShopConfig();
 });

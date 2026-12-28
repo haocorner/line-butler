@@ -68,8 +68,7 @@ Worker 秒回確認＋追問門的種類/狀況/公司或門市名稱/地點/聯
 傳照片任何狀態都秒回確認：有未結或最近案件（已聯絡/已關閉，存
 `fixflow:last:<userId>`）直接附案、進佇列同步 Sheet 照片張數，已聯絡/已關閉後
 補照片每案推老闆提醒一次；完全沒案件先留著照片並引導描述狀況，開案自動附上；
-重送去重仍回確認，群組圖片維持非 @ 丟棄。Flex 被拒退純文字。示範店家電話預設
-04-2291-1234（僅示範），`POST /fixflow/shop {phone}` 可覆蓋。
+重送去重仍回確認，群組圖片維持非 @ 丟棄。Flex 被拒退純文字。店家電話未設定不顯示示範值，`POST /fixflow/shop {phone}` 設定。
 
 防漏接（2026-12-28）：案件索引 `fixflow:case:<leadId>` 存完整狀態（TTL 30 天，
 待處理→已聯絡→已完成，老闆卡兩顆 postback 按鈕更新並進佇列同步 Sheet）。
@@ -95,7 +94,7 @@ OA 回應設定維持：聊天關、Webhook 開、自動回應關、歡迎訊息
 門市/地點/電話/時間；純產品詢價仍分產品詢價）；維修/新機安裝/緊急送訊息
 開案件（分類經測試驗證）。公司介紹直接開官網產品介紹頁
 （`POST /fixflow/website {url}` 存 KV `fixflow:websiteUrl` 可換店家產品頁，
-只收 https，沒設定用示範 https://m.auto-door.com.tw/shop.php；換連結後重跑
+只收 https，沒設定改訊息提示不連示範官網；換連結後重跑
 setup 腳本更新預設選單，舊選單自動清理）。簡易排除 postback 回附圖回覆：步驟圖（1080x1540，
 `../rich-menu/make-troubleshoot.py` 產生、128 色內嵌 base64，Worker 公開供圖
 `GET /fixflow/troubleshoot.png`，不用圖床不會過期）＋基礎判斷文字卡
@@ -199,6 +198,24 @@ token/連結、圖文選單與一般管家佇列；未知 `fixflow:*` key 保留
   回綁定/模式/設定是否齊/案件數/最近投遞，不含秘密值，交付驗收先跑這支。
 - 加好友歡迎訊息＋選單引導；位置訊息可當地址併案。
 - 案件頁安全標頭：no-store、no-referrer、noindex、nosniff。
-- 已知取捨（第二家店前處理）：示範電話/官網是程式預設值，交付漏設會用到
-  示範值，驗收用 status 的 shopPhoneSet/websiteSet 把關；行業內容寫死程式，
-  抽 SHOP_CONFIG 前換行業需改程式；多店先維持一店一 Worker 隔離。
+- 多店先維持一店一 Worker 隔離。
+
+### SHOP_CONFIG 行業設定檔（2026-12-28 抽出）
+
+關鍵字、分類規則、症狀/產品詞、追問欄位、情境按鈕、圖文選單文字、
+簡易排除內容、歡迎詞、提醒參數、店家資訊（店名/電話/官網產品頁/
+服務區/營業時間）集中在 `worker.js` 的 `DEFAULT_SHOP_CONFIG`（自動門範本）。
+換行業只改設定不改邏輯，三種覆蓋方式擇一：
+
+1. 部署後 `POST /fixflow/shop-config`（Bearer，client
+   `set-fixflow-shop-config <config.json>`）存 KV，立即生效（60 秒快取）；
+   `GET /fixflow/shop-config` 查目前設定與警告。秘密欄位自動剔除。
+2. Cloudflare 環境變數 `FIXFLOW_SHOP_CONFIG_JSON`（JSON 字串）。
+3. 直接改 `DEFAULT_SHOP_CONFIG` 後重新部署（新行業範本）。
+
+店家電話/官網**未設定不顯示示範值**：打給店家按鈕隱藏、選單聯絡/公司介紹
+改訊息提示，`GET /fixflow/status` 的 `configWarnings` 列未設定項，
+交付驗收必須清空警告（或明確接受）。既有 KV 電話/官網設定優先於設定檔。
+簡易排除步驟圖為自動門版（`troubleshoot.imageIndustry`），換行業需重產圖。
+交付包（設定清單/部署/綁定/驗收/店家手冊/FAQ/換行業範本）：
+`~/workspace/your_files/fixflow-share/交付包/`。
