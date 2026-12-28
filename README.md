@@ -196,6 +196,10 @@ token/連結、圖文選單與一般管家佇列；未知 `fixflow:*` key 保留
   「綁定老闆 碼」完成綁定，沒碼不能綁防劫通知。
 - 模組狀態總覽：`GET /fixflow/status`（Bearer，client `fixflow-status`）
   回綁定/模式/設定是否齊/案件數/最近投遞，不含秘密值，交付驗收先跑這支。
+- AI 摘要診斷：`POST /fixflow/ai-test`（Bearer，client `fixflow-ai-test`）
+  合成案件跑一次 AI 潤飾，不存案不推播；回 summarySource 與錯誤類型
+  （auth_rejected/model_or_endpoint_not_found/rate_limited/timeout 等，不含 key），
+  填 `FIXFLOW_AI_API_KEY` 後驗證啟用先跑這支。
 - 加好友歡迎訊息＋選單引導；位置訊息可當地址併案。
 - 案件頁安全標頭：no-store、no-referrer、noindex、nosniff。
 - 多店先維持一店一 Worker 隔離。

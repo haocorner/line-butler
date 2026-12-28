@@ -433,7 +433,7 @@ export function fixflowReply({ leadId, isNew, missing, emergency, safety, catego
 // 行業內容（關鍵字 FIXFLOW_KEYWORDS、分類 classifyFixflow、簡易排除卡、
 // 選單圖）目前寫在程式，換行業改這幾處，見 README 模組手冊。
 export const FIXFLOW_MODULE = {
-  version: "module-shopconfig-2026-12-28",
+  version: "module-aitest-2026-12-28",
   get industry() { return SHOP_CONFIG.industry; },
   get casePrefix() { return SHOP_CONFIG.casePrefix; },
   get remindAfterMinutes() { return SHOP_CONFIG.reminders.afterMinutes; },
@@ -2302,9 +2302,10 @@ export async function purgeFixflowRecords(env) {
 }
 
 // AI 潤飾（選配）：有 key 才呼叫 OpenAI 相容 API；任何失敗回 null 用規則版。
-export async function aiPolishSummary(fetchImpl, env, caseInfo) {
+// Detailed 版回錯誤類型（不含 key）供 /fixflow/ai-test 診斷驗證。
+export async function aiPolishSummaryDetailed(fetchImpl, env, caseInfo) {
   const key = env.FIXFLOW_AI_API_KEY;
-  if (!key) return null;
+  if (!key) return { ok: false, errorType: "not_configured", httpStatus: null, model: null };
   const base = (env.FIXFLOW_AI_BASE_URL || "https://generativelanguage.googleapis.com/v1beta/openai").replace(/\/$/, "");
   // 預設新版 Flash-Lite：免費額度約 500 次/日（2.5 版僅約 20 次/日）；
   // Google 不保證額度，以 AI Studio 專案頁為準。FIXFLOW_AI_MODEL 可覆蓋。
@@ -2326,20 +2327,34 @@ export async function aiPolishSummary(fetchImpl, env, caseInfo) {
       }),
       new Promise((_, reject) => { timer = setTimeout(() => reject(new Error("ai timeout")), 8000); }),
     ]);
-    if (!res || !res.ok) return null;
+    if (!res || !res.ok) {
+      const status = res ? res.status : null;
+      const errorType = status === 401 || status === 403 ? "auth_rejected"
+        : status === 404 ? "model_or_endpoint_not_found"
+        : status === 429 ? "rate_limited"
+        : status >= 500 ? "provider_server_error" : "http_error";
+      return { ok: false, errorType, httpStatus: status, model };
+    }
     const body = await res.json().catch(() => null);
     const text = body && body.choices && body.choices[0] && body.choices[0].message
       ? body.choices[0].message.content : "";
     const m = String(text || "").match(/\{[\s\S]*\}/);
-    if (!m) return null;
+    if (!m) return { ok: false, errorType: "unparsable_response", httpStatus: res.status, model };
     const parsed = JSON.parse(m[0]);
-    if (!parsed.summary) return null;
-    return { summary: String(parsed.summary).slice(0, 300), category: parsed.category || null };
-  } catch {
-    return null;
+    if (!parsed.summary) return { ok: false, errorType: "empty_summary", httpStatus: res.status, model };
+    return { ok: true, summary: String(parsed.summary).slice(0, 300),
+      category: parsed.category || null, httpStatus: res.status, model };
+  } catch (e) {
+    const errorType = e && e.message === "ai timeout" ? "timeout" : "network_or_parse_error";
+    return { ok: false, errorType, httpStatus: null, model };
   } finally {
     clearTimeout(timer);
   }
+}
+
+export async function aiPolishSummary(fetchImpl, env, caseInfo) {
+  const r = await aiPolishSummaryDetailed(fetchImpl, env, caseInfo);
+  return r.ok ? { summary: r.summary, category: r.category } : null;
 }
 
 // 通知信（選配 Resend）：三個設定齊了才寄；回傳是否寄出，不丟例外。
@@ -3409,6 +3424,32 @@ export async function handleRequest(request, env, fetchImpl = fetch, ctx = null)
       storage: env.DB ? "d1-or-kv" : "kv",
       aiConfigured: Boolean(env.FIXFLOW_AI_API_KEY),
       emailConfigured: Boolean(env.RESEND_API_KEY && env.FIXFLOW_NOTIFY_EMAIL && env.FIXFLOW_EMAIL_FROM) });
+  }
+
+  // AI 摘要診斷（Bearer）：合成案件跑一次 AI 潤飾，不存案、不推播；
+  // 回 summarySource 與錯誤類型（不含 key），供填 key 後驗證啟用。
+  if (path === "/fixflow/ai-test" && request.method === "POST") {
+    if (!isAuthorized(request, env)) return jsonResponse({ error: "unauthorized" }, 401);
+    const synthetic = mergeFixflowCaseRecord(null, {
+      type: "fixflow", timestamp: Date.now(),
+      fixflow: {
+        leadId: "FF-AI-TEST", isNew: true, category: "自動門維修", urgency: "high",
+        emergency: false, company: "範例門市", area: "台中市北屯區",
+        address: "台中市北屯區範例路100號", phone: "0912345678",
+        preferredTime: "明天下午", doorType: "自動門", symptom: "門卡住無法開啟",
+        missing: [], status: "待處理", photoCount: 1,
+        allMessages: ["自動門卡住，門不開", "範例門市 台中市北屯區範例路100號 0912-345-678 明天下午方便"],
+      },
+    });
+    const r = await aiPolishSummaryDetailed(fetchImpl, env, synthetic);
+    return jsonResponse({
+      ok: r.ok, aiConfigured: Boolean(env.FIXFLOW_AI_API_KEY),
+      summarySource: r.ok ? "ai" : "rule",
+      summary: r.ok ? r.summary : synthetic.summary,
+      category: r.ok ? r.category : synthetic.category,
+      errorType: r.ok ? null : r.errorType,
+      httpStatus: r.httpStatus, model: r.model,
+    });
   }
 
   if (path === "/webhook" && request.method === "POST") {

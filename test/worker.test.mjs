@@ -2059,3 +2059,27 @@ test("SHOP_CONFIG：換行業只改設定、未設定電話官網不顯示示範
   assert.ok(body.warnings.some((w) => w.includes("shopPhone")));
   resetShopConfig();
 });
+
+test("AI 診斷端點：合成案件不存案、成功回 ai、401 回 auth_rejected", async () => {
+  const kv = mockKV();
+  const auth = { Authorization: `Bearer ${QUEUE_TOKEN}`, "Content-Type": "application/json" };
+  const noAuth = await handleRequest(new Request("https://w/fixflow/ai-test", { method: "POST" }),
+    mockEnv(kv), async () => new Response("{}"));
+  assert.equal(noAuth.status, 401);
+  const env = { ...mockEnv(kv), FIXFLOW_AI_API_KEY: "test-key" };
+  const okRes = await handleRequest(new Request("https://w/fixflow/ai-test", { method: "POST", headers: auth }),
+    env, async () => new Response(JSON.stringify({
+      choices: [{ message: { content: '{"summary":"範例門市自動門卡住，資料齊全待聯絡","category":"自動門維修"}' } }],
+    }), { status: 200 }));
+  const okBody = await okRes.json();
+  assert.equal(okBody.ok, true);
+  assert.equal(okBody.summarySource, "ai");
+  assert.match(okBody.summary, /待聯絡/);
+  assert.equal(kv.store.size, 0); // 不存案
+  const badRes = await handleRequest(new Request("https://w/fixflow/ai-test", { method: "POST", headers: auth }),
+    env, async () => new Response("{}", { status: 401 }));
+  const badBody = await badRes.json();
+  assert.equal(badBody.ok, false);
+  assert.equal(badBody.errorType, "auth_rejected");
+  assert.equal(badBody.summarySource, "rule");
+});
