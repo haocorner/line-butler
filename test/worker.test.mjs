@@ -160,7 +160,7 @@ test("/push：需 Bearer，呼叫 LINE push API 並回傳結果", async () => {
 test("/health：免授權回 ok，不洩漏設定", async () => {
   const res = await handleRequest(new Request("https://w/health"), mockEnv(mockKV()));
   assert.equal(res.status, 200);
-  assert.deepEqual(await res.json(), { ok: true, fixflow: "module-aitest-2026-12-28" });
+  assert.deepEqual(await res.json(), { ok: true, fixflow: "module-replies-2026-12-28" });
 });
 
 test("/queue：沒訊息時不呼叫 KV list（省免費額度）；ack 不撤旗標、旗標夠舊才撤", async () => {
@@ -1960,7 +1960,7 @@ test("模組化：老闆綁定碼、歡迎訊息、位置併案、狀態總覽�
   // 狀態總覽不含秘密
   const st = await (await handleRequest(new Request("https://w/fixflow/status", auth), env)).json();
   assert.equal(st.ownerBound, true);
-  assert.equal(st.module.version, "module-aitest-2026-12-28");
+  assert.equal(st.module.version, "module-replies-2026-12-28");
   assert.doesNotMatch(JSON.stringify(st), new RegExp(QUEUE_TOKEN));
   // 案件頁安全標頭
   kv.store.set("fixflow:casesToken", "tok123");
@@ -2082,4 +2082,138 @@ test("AI 診斷端點：合成案件不存案、成功回 ai、401 回 auth_reje
   assert.equal(badBody.ok, false);
   assert.equal(badBody.errorType, "auth_rejected");
   assert.equal(badBody.summarySource, "rule");
+});
+
+test("助理回覆六項：營業時間聯絡提示（營業內/下班後/週日）", async () => {
+  const { fixflowContactNotice } = await import("../worker.js");
+  const taipei = (y, mo, d, h) => Date.UTC(y, mo - 1, d, h - 8);
+  assert.match(fixflowContactNotice(taipei(2026, 12, 28, 10)), /盡快/); // 週一上午
+  assert.match(fixflowContactNotice(taipei(2026, 12, 28, 20)), /明天早上9:00後/); // 週一晚下班
+  assert.match(fixflowContactNotice(taipei(2026, 12, 27, 10)), /明天早上9:00後/); // 週日休息
+  assert.match(fixflowContactNotice(taipei(2026, 12, 26, 19)), /週一早上9:00後/); // 週六晚→週一
+  assert.match(fixflowContactNotice(taipei(2026, 12, 28, 7)), /今天早上9:00後/); // 開店前
+});
+
+test("助理回覆六項一條龍：確認資訊/修改/找真人暫停/完工/滿意度/保養提醒", async () => {
+  const kv = mockKV(); const env = mockEnv(kv);
+  kv.store.set("fixflow:owner", "UOWNER");
+  kv.store.set("fixflow:shopPhone", "04-2291-1234");
+  kv.store.set("fixflow:casesToken", "tok123");
+  const bodies = (calls) => calls.map((c) => String(c.opts.body || "")).join("\n");
+  const pb = (data, userId = "U123") => ({
+    type: "postback", timestamp: Date.now(), replyToken: "rt-pb",
+    source: { type: "user", userId }, postback: { data },
+  });
+  // 1) 資料齊全新案：成立卡附確認按鈕
+  let r = await postWebhook(env, [textEvent({ id: "six1",
+    text: "自動門門卡住 張柏芝 0912-123-456 台中市北屯區太原路三段100號 明天上午方便" })]);
+  assert.match(bodies(r.calls), /資訊正確嗎/);
+  assert.match(bodies(r.calls), /fixflow_confirm_ok/);
+  assert.match(bodies(r.calls), /fixflow_confirm_edit/);
+  const leadId = JSON.parse(kv.store.get("fixflow:open:U123")).leadId;
+  // 2) 要修改→引導補正；補正電話→重出成立卡＋老闆資訊已修改通知
+  r = await postWebhook(env, [pb(`action=fixflow_confirm_edit&id=${leadId}`)]);
+  assert.match(bodies(r.calls), /哪裡要改/);
+  r = await postWebhook(env, [textEvent({ id: "six2", text: "電話改 0917-111-222" })]);
+  assert.match(bodies(r.calls), /訂單成立/);
+  assert.match(bodies(r.calls), /資訊已修改/);
+  assert.match(bodies(r.calls), /0917111222/);
+  // 3) 確認正確→標記已確認
+  r = await postWebhook(env, [pb(`action=fixflow_confirm_ok&id=${leadId}`)]);
+  assert.match(bodies(r.calls), /謝謝確認/);
+  assert.equal(JSON.parse(kv.store.get(`fixflow:case:${leadId}`)).infoConfirmed, true);
+  // 4) 找真人→回覆＋推老闆個人；之後補充只短回不追問
+  r = await postWebhook(env, [textEvent({ id: "six3", text: "找真人" })]);
+  assert.match(bodies(r.calls), /通知店家真人接手/);
+  assert.ok(r.calls.some((c) => String(c.opts.body).includes('"to":"UOWNER"')
+    && String(c.opts.body).includes("客人找真人")));
+  assert.equal(JSON.parse(kv.store.get(`fixflow:case:${leadId}`)).humanHandoff, true);
+  r = await postWebhook(env, [textEvent({ id: "six4", text: "我在門口等" })]);
+  assert.match(bodies(r.calls), /已經通知店家真人接手/);
+  assert.doesNotMatch(bodies(r.calls), /還差|再麻煩你補/);
+  // 重複喊真人不重推老闆
+  r = await postWebhook(env, [textEvent({ id: "six5", text: "真人客服" })]);
+  assert.ok(!r.calls.some((c) => String(c.opts.body).includes('"to":"UOWNER"')));
+  // 5) 老闆已聯絡解除暫停；已完成推完工卡＋排保養
+  r = await postWebhook(env, [pb(`action=fixflow_contacted&id=${leadId}`, "UOWNER")]);
+  assert.equal(JSON.parse(kv.store.get(`fixflow:case:${leadId}`)).humanHandoff, false);
+  r = await postWebhook(env, [pb(`action=fixflow_done&id=${leadId}`, "UOWNER")]);
+  assert.ok(r.calls.some((c) => String(c.opts.body).includes('"to":"U123"')
+    && String(c.opts.body).includes("完工回報")));
+  assert.match(bodies(r.calls), /fixflow_rate/);
+  assert.match(bodies(r.calls), /很滿意/);
+  const maintain = JSON.parse(kv.store.get(`fixflow:maintain:${leadId}`));
+  assert.ok(maintain.dueAt - maintain.doneAt >= 180 * 86400e3 - 1000);
+  // 重複點已完成不重推完工卡
+  r = await postWebhook(env, [pb(`action=fixflow_done&id=${leadId}`, "UOWNER")]);
+  assert.ok(!r.calls.some((c) => String(c.opts.body).includes("完工回報")
+    && String(c.opts.body).includes('"to":"U123"')));
+  // 6) 不滿意評分→記錄＋立刻通知老闆；重複評分不重推
+  r = await postWebhook(env, [pb(`action=fixflow_rate&id=${leadId}&value=bad`)]);
+  assert.match(bodies(r.calls), /很抱歉/);
+  assert.ok(r.calls.some((c) => String(c.opts.body).includes('"to":"UOWNER"')
+    && String(c.opts.body).includes("不滿意")));
+  assert.equal(JSON.parse(kv.store.get(`fixflow:case:${leadId}`)).satisfaction, "bad");
+  r = await postWebhook(env, [pb(`action=fixflow_rate&id=${leadId}&value=good`)]);
+  assert.match(bodies(r.calls), /已經收到你的評分/);
+  assert.ok(!r.calls.some((c) => String(c.opts.body).includes('"to":"UOWNER"')));
+  // 統整表顯示確認與滿意度
+  const html = await (await handleRequest(
+    new Request("https://w/fixflow/cases?key=tok123"), env)).text();
+  assert.match(html, /資訊已確認/);
+  assert.match(html, /不滿意/);
+  // 7) 保養到期推播一次；拒絕後標記不再提醒
+  const schedCalls = [];
+  const schedFetch = async (url, opts) => {
+    schedCalls.push({ url, opts });
+    return new Response("{}", { status: 200 });
+  };
+  const due = maintain.dueAt + 1000;
+  const s1 = await handleScheduled(env, schedFetch, due, { forceMaintenance: true });
+  assert.deepEqual(s1.maintenanceReminded, [leadId]);
+  assert.ok(schedCalls.some((c) => String(c.opts.body).includes("保養提醒")));
+  const s2 = await handleScheduled(env, schedFetch, due + 86400e3, { forceMaintenance: true });
+  assert.deepEqual(s2.maintenanceReminded, []);
+  r = await postWebhook(env, [pb(`action=fixflow_maintain_optout&id=${leadId}`)]);
+  assert.match(bodies(r.calls), /不再傳保養提醒/);
+  assert.equal(JSON.parse(kv.store.get(`fixflow:maintain:${leadId}`)).optOut, true);
+});
+
+test("助理回覆六項：SHOP_CONFIG 開關與保養天數可設定", async () => {
+  const { configureShop, resetShopConfig, isHumanHandoffText, fixflowFeature } =
+    await import("../worker.js");
+  try {
+    assert.equal(isHumanHandoffText("我要找真人"), true);
+    assert.equal(isHumanHandoffText("真人"), true);
+    assert.equal(isHumanHandoffText("自動門門卡住"), false);
+    configureShop({ features: {
+      humanHandoff: { enabled: false },
+      maintenanceReminder: { enabled: true, days: 90 },
+      contactHours: { enabled: true, openHour: 8, closeHour: 20, closedWeekdays: [] },
+    } });
+    assert.equal(isHumanHandoffText("找真人"), false);
+    assert.equal(fixflowFeature("maintenanceReminder").days, 90);
+  } finally { resetShopConfig(); }
+});
+
+test("保養提醒一鍵登記：帶舊案資料開保養新案，只追問時間", async () => {
+  const kv = mockKV(); const env = mockEnv(kv);
+  kv.store.set("fixflow:owner", "UOWNER");
+  kv.store.set("fixflow:maintain:FF-OLD", JSON.stringify({
+    leadId: "FF-OLD", customerUserId: "U123", dueAt: Date.now() - 1000,
+    info: { contactName: "張柏芝", phone: "0917111222", area: "台中市北屯區",
+      address: "台中市北屯區太原路三段100號", doorType: "自動門", symptom: "門卡住" },
+  }));
+  const r = await postWebhook(env, [{
+    type: "postback", timestamp: Date.now(), replyToken: "rt",
+    source: { type: "user", userId: "U123" },
+    postback: { data: "action=fixflow_maintain_book&id=FF-OLD" },
+  }]);
+  const bodies = r.calls.map((c) => String(c.opts.body || "")).join("\n");
+  assert.match(bodies, /保養維護/);
+  assert.match(bodies, /方便聯絡的時間/);
+  const open = JSON.parse(kv.store.get("fixflow:open:U123"));
+  assert.notEqual(open.leadId, "FF-OLD");
+  assert.equal(open.category, "保養維護");
+  assert.equal(JSON.parse(kv.store.get("fixflow:maintain:FF-OLD")).bookedLeadId, open.leadId);
 });
