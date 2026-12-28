@@ -160,7 +160,7 @@ test("/push：需 Bearer，呼叫 LINE push API 並回傳結果", async () => {
 test("/health：免授權回 ok，不洩漏設定", async () => {
   const res = await handleRequest(new Request("https://w/health"), mockEnv(mockKV()));
   assert.equal(res.status, 200);
-  assert.deepEqual(await res.json(), { ok: true, fixflow: "demo-autodoor-fastdeliver-2026-12-28" });
+  assert.deepEqual(await res.json(), { ok: true, fixflow: "demo-autodoor-backend-2026-12-28" });
 });
 
 test("/queue：沒訊息時不呼叫 KV list（省免費額度）；ack 不撤旗標、旗標夠舊才撤", async () => {
@@ -1365,4 +1365,134 @@ test("FixFlow 第一次投遞失敗：同 waitUntil 內快速重試 push，不�
   assert.equal(diag.length, 1);
   assert.equal(diag[0].redeliver, false);
   assert.ok(typeof diag[0].durationMs === "number");
+});
+
+// ---------- 後台獨立化（2026-12-28） ----------
+import { syncFixflowQueue, fixflowRuleSummary, mergeFixflowCaseRecord } from "../worker.js";
+
+function fixflowQueueRecord(over = {}) {
+  return {
+    type: "fixflow", text: "【FixFlow新案件 FF-20261228-900】自動門門卡住",
+    userId: "U123", sourceType: "user", timestamp: 1797660000000, messageId: "m900",
+    fixflow: {
+      leadId: "FF-20261228-900", isNew: true, category: "自動門維修", urgency: "high",
+      emergency: false, company: "泰山門市", area: "台中市北屯區", phone: "0912345678",
+      preferredTime: "明天下午", doorType: "自動門", symptom: "門卡住", missing: [],
+      allMessages: ["自動門門卡住", "泰山門市 台中市北屯區 0912-345-678 明天下午方便"],
+      createdAt: 1797660000000, photos: [], photoCount: 1, status: "待處理",
+      delivery: "delivered", replyDelivered: true, ownerNotified: true,
+    },
+    ...over,
+  };
+}
+
+test("後台獨立化：規則摘要組句完整、不靠 AI", () => {
+  const merged = mergeFixflowCaseRecord(null, fixflowQueueRecord(), 1797660000000);
+  assert.match(merged.summary, /自動門維修（急迫度高）/);
+  assert.match(merged.summary, /泰山門市/);
+  assert.match(merged.summary, /資料齊全/);
+  assert.equal(merged.summarySource, "rule");
+  assert.equal(merged.history.length, 1);
+  assert.match(fixflowRuleSummary({ ...merged, missing: ["聯絡電話"] }), /還缺：聯絡電話/);
+});
+
+test("後台獨立化：cron 同步寫案件紀錄並 ack，一般管家訊息不碰", async () => {
+  const kv = mockKV();
+  kv.store.set("1797660000000-m900", JSON.stringify(fixflowQueueRecord()));
+  kv.store.set("1797660001000-m901", JSON.stringify({ text: "提醒我買牛奶", userId: "U123" }));
+  const env = mockEnv(kv);
+  const r = await syncFixflowQueue(env, async () => new Response("{}", { status: 200 }), 1797660060000);
+  assert.equal(r.synced, 1);
+  assert.equal(r.acked, 1);
+  assert.equal(kv.store.has("1797660000000-m900"), false); // Worker 自己 ack
+  assert.equal(kv.store.has("1797660001000-m901"), true); // 管家訊息留給 hook
+  const saved = JSON.parse(kv.store.get("fixflow:case:FF-20261228-900"));
+  assert.match(saved.summary, /泰山門市/);
+  assert.equal(saved.info.phone, "0912345678");
+});
+
+test("後台獨立化：投遞未完成不 ack，留給 redeliver", async () => {
+  const kv = mockKV();
+  const rec = fixflowQueueRecord();
+  rec.fixflow.delivery = "pending"; rec.fixflow.replyDelivered = false;
+  kv.store.set("1797660000000-m900", JSON.stringify(rec));
+  const r = await syncFixflowQueue(mockEnv(kv), async () => new Response("{}", { status: 200 }), 1797660060000);
+  assert.equal(r.synced, 1);
+  assert.equal(r.acked, 0);
+  assert.equal(kv.store.has("1797660000000-m900"), true);
+});
+
+test("後台獨立化：AI key 設定槽有 key 才呼叫、失敗退規則版", async () => {
+  const kv = mockKV();
+  kv.store.set("1797660000000-m900", JSON.stringify(fixflowQueueRecord()));
+  const env = { ...mockEnv(kv), FIXFLOW_AI_API_KEY: "test-key" };
+  const aiFetch = async (url) => {
+    assert.match(url, /chat\/completions/);
+    return new Response(JSON.stringify({
+      choices: [{ message: { content: '{"summary":"泰山門市自動門卡住，資料齊全待聯絡","category":"自動門維修"}' } }],
+    }), { status: 200 });
+  };
+  await syncFixflowQueue(env, aiFetch, 1797660060000);
+  const saved = JSON.parse(kv.store.get("fixflow:case:FF-20261228-900"));
+  assert.equal(saved.summarySource, "ai");
+  assert.match(saved.summary, /待聯絡/);
+});
+
+test("後台獨立化：寄信設定槽齊了才寄、沒設定不卡", async () => {
+  const kv = mockKV();
+  kv.store.set("1797660000000-m900", JSON.stringify(fixflowQueueRecord()));
+  const calls = [];
+  const env = { ...mockEnv(kv), RESEND_API_KEY: "re_test",
+    FIXFLOW_NOTIFY_EMAIL: "owner@example.com", FIXFLOW_EMAIL_FROM: "FixFlow <fixflow@example.com>" };
+  await syncFixflowQueue(env, async (url) => {
+    calls.push(url);
+    return new Response("{}", { status: 200 });
+  }, 1797660060000);
+  assert.deepEqual(calls, ["https://api.resend.com/emails"]);
+  const saved = JSON.parse(kv.store.get("fixflow:case:FF-20261228-900"));
+  assert.deepEqual(saved.emailedStages, ["complete"]);
+});
+
+test("後台獨立化：案件頁 token 授權、篩選與搜尋、不公開", async () => {
+  const kv = mockKV();
+  const env = mockEnv(kv);
+  const auth = { Authorization: `Bearer ${QUEUE_TOKEN}` };
+  const tokRes = await handleRequest(new Request("https://worker.example/fixflow/cases-token",
+    { method: "POST", headers: auth }), env, async () => new Response("{}"));
+  const { path } = await tokRes.json();
+  assert.match(path, /^\/fixflow\/cases\?key=[0-9a-f]{48}$/);
+  kv.store.set("1797660000000-m900", JSON.stringify(fixflowQueueRecord()));
+  await syncFixflowQueue(env, async () => new Response("{}", { status: 200 }), 1797660060000);
+  const noKey = await handleRequest(new Request("https://worker.example/fixflow/cases"), env,
+    async () => new Response("{}"));
+  assert.equal(noKey.status, 401);
+  const page = await handleRequest(new Request(`https://worker.example${path}`), env,
+    async () => new Response("{}"));
+  assert.equal(page.status, 200);
+  const html = await page.text();
+  assert.match(html, /FF-20261228-900/);
+  assert.match(html, /泰山門市/);
+  assert.match(html, /tel:\+886912345678/);
+  const filtered = await handleRequest(
+    new Request(`https://worker.example${path}&status=${encodeURIComponent("已完成")}`), env,
+    async () => new Response("{}"));
+  assert.match(await filtered.text(), /沒有符合的案件/);
+  const searched = await handleRequest(
+    new Request(`https://worker.example${path}&q=0912345678`), env,
+    async () => new Response("{}"));
+  assert.match(await searched.text(), /FF-20261228-900/);
+});
+
+test("後台獨立化：D1 binding 存在時寫 D1，失敗退 KV", async () => {
+  const kv = mockKV();
+  kv.store.set("1797660000000-m900", JSON.stringify(fixflowQueueRecord()));
+  const rows = [];
+  const env = { ...mockEnv(kv), DB: { prepare(sql) {
+    return { bind(...args) { rows.push({ sql, args }); return this; },
+      async run() { return { success: true }; },
+      async all() { return { results: [] }; } };
+  } } };
+  const r = await syncFixflowQueue(env, async () => new Response("{}", { status: 200 }), 1797660060000);
+  assert.equal(r.synced, 1);
+  assert.ok(rows.some((x) => /INSERT INTO fixflow_cases/.test(x.sql)));
 });

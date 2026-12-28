@@ -240,7 +240,26 @@ export async function findRecentFixflowCase(env, userId) {
       if (rec.type !== "fixflow" || rec.userId !== userId || !rec.fixflow) continue;
       if (!best || (rec.timestamp || 0) > (best.timestamp || 0)) best = rec;
     }
-    if (!best) return null;
+    if (!best) {
+      // 佇列紀錄可能已被 cron 同步 ack，改從案件索引找該客戶最近未結案件
+      const idx = await env.QUEUE.list({ prefix: "fixflow:case:" }).catch(() => ({ keys: [] }));
+      let bestCase = null;
+      for (const { name } of idx.keys || []) {
+        const raw = await env.QUEUE.get(name).catch(() => null);
+        if (!raw) continue;
+        let c; try { c = JSON.parse(raw); } catch { continue; }
+        if (c.customerUserId !== userId || c.status !== "待處理") continue;
+        if (!bestCase || (c.createdAt || 0) > (bestCase.createdAt || 0)) bestCase = c;
+      }
+      if (!bestCase) return null;
+      return {
+        leadId: bestCase.leadId, createdAt: bestCase.createdAt,
+        info: bestCase.info || {}, messages: bestCase.messages || [],
+        photos: [], category: bestCase.category, urgency: bestCase.urgency,
+        emergency: bestCase.emergency, status: bestCase.status,
+        completeAt: bestCase.completeAt || null, photoOwnerNotified: false,
+      };
+    }
     const ff = best.fixflow;
     return {
       leadId: ff.leadId, createdAt: ff.createdAt || best.timestamp,
@@ -641,7 +660,7 @@ export async function deliverFixflow(fetchImpl, env, { recordKey, record, replyT
         ? [ownerId, sheetUrl || ""]
         : await Promise.all([
           env.QUEUE.get(FIXFLOW_OWNER_KEY).catch(() => null),
-          env.QUEUE.get(FIXFLOW_SHEET_URL_KEY).catch(() => null),
+          env.QUEUE.get(FIXFLOW_CASES_URL_KEY).catch(() => null).then(async (u) => u || env.QUEUE.get(FIXFLOW_SHEET_URL_KEY).catch(() => null)),
         ]);
       if (!oid) return { ok: false, status: 0, error: "no-owner-set", attempts: 0 };
       const ownerCard = fixflowOwnerCard({
@@ -669,7 +688,7 @@ export async function deliverFixflow(fetchImpl, env, { recordKey, record, replyT
         retryJobs.push((async () => {
           const oid = ownerId !== undefined ? ownerId : await env.QUEUE.get(FIXFLOW_OWNER_KEY).catch(() => null);
           if (!oid) return;
-          const surl = sheetUrl !== undefined ? sheetUrl : await env.QUEUE.get(FIXFLOW_SHEET_URL_KEY).catch(() => null);
+          const surl = sheetUrl !== undefined ? sheetUrl : (await env.QUEUE.get(FIXFLOW_CASES_URL_KEY).catch(() => null)) || await env.QUEUE.get(FIXFLOW_SHEET_URL_KEY).catch(() => null);
           const ownerCard = fixflowOwnerCard({
             leadId: ff.leadId, isNew: ff.isNew, category: ff.category, urgency: ff.urgency,
             emergency: ff.emergency, info, missing, text, photoCount: ff.photoCount || 0,
@@ -719,16 +738,366 @@ export async function deliverFixflow(fetchImpl, env, { recordKey, record, replyT
   return { replyResult, ownerResult, fallbackResult, record: deliverFixflow.lastUpdated };
 }
 
+// ---------- FixFlow 後台獨立化（2026-12-28 使用者拍板先做） ----------
+// 背景整理不再靠 Muse hook：Worker 自己把佇列案件同步進案件紀錄、
+// 產生摘要、（有設定才）寄通知信，同步成功自己 ack 佇列。
+// 儲存：有 D1 binding（env.DB）寫 D1；沒有就用 KV 案件索引
+// fixflow:case:<leadId>（完整欄位＋狀態歷程，TTL 180 天），兩者介面相同，
+// 案件頁讀同一份。Google Sheet 降為選配鏡像，不再是必要路徑。
+// AI 摘要：規則版先行不靠 key；填了 FIXFLOW_AI_API_KEY（Cloudflare secret）
+// 才呼叫 OpenAI 相容 API 潤飾摘要＋核對分類，失敗自動退規則版。
+// 通知信：填了 RESEND_API_KEY＋FIXFLOW_NOTIFY_EMAIL＋FIXFLOW_EMAIL_FROM
+// 才寄，沒設定不寄也不卡流程（老闆 LINE 推播是主通知）。
+export const FIXFLOW_CASES_URL_KEY = "fixflow:casesUrl";
+export const FIXFLOW_CASES_TOKEN_KEY = "fixflow:casesToken";
+export const FIXFLOW_RECORD_TTL_SECONDS = 180 * 24 * 60 * 60;
+
+export function fixflowRuleSummary(c) {
+  const info = c.info || {};
+  const bits = [];
+  bits.push(`${c.category || "自動門維修"}${c.emergency ? "（緊急）" : c.urgency === "high" ? "（急迫度高）" : ""}`);
+  const cond = [info.doorType, info.symptom].filter(Boolean).join(" ");
+  if (cond) bits.push(cond);
+  if (info.company) bits.push(info.company);
+  if (info.area) bits.push(info.area);
+  if (info.phone) bits.push(`電話 ${info.phone}`);
+  if (info.preferredTime) bits.push(`方便時間 ${info.preferredTime}`);
+  if ((c.photoCount || 0) > 0) bits.push(`照片 ${c.photoCount} 張`);
+  bits.push((c.missing || []).length ? `還缺：${c.missing.join("、")}` : "資料齊全");
+  bits.push(`狀態：${c.status || "待處理"}`);
+  return bits.join("｜");
+}
+
+// 把佇列紀錄（fixflow / fixflow_photo / fixflow_status）併進案件紀錄。
+// existing 為已存案件（可 null），回傳合併後完整案件，含狀態歷程 history。
+export function mergeFixflowCaseRecord(existing, record, now = Date.now()) {
+  const ff = (record && record.fixflow) || {};
+  const leadId = ff.leadId || (existing && existing.leadId);
+  if (!leadId) return null;
+  const prev = existing || {};
+  const info = { ...(prev.info || {}) };
+  for (const k of ["company", "area", "phone", "preferredTime", "doorType", "symptom"]) {
+    const v = ff[k] !== undefined ? ff[k] : (ff.info && ff.info[k]);
+    if (v) info[k] = v;
+  }
+  const missing = ff.missing !== undefined ? ff.missing : fixflowMissing(info);
+  const status = ff.status || prev.status || "待處理";
+  const messages = ff.allMessages && ff.allMessages.length
+    ? ff.allMessages
+    : (prev.messages || []);
+  const history = Array.isArray(prev.history) ? [...prev.history] : [];
+  const eventLabel = record.type === "fixflow_photo" ? `客戶傳照片（共 ${ff.photoCount || 0} 張）`
+    : record.type === "fixflow_status" ? `狀態改為${status}`
+    : ff.isNew ? "新案件登記" : "客戶補充資料";
+  const lastHist = history[history.length - 1];
+  if (!lastHist || lastHist.label !== eventLabel || now - (lastHist.at || 0) > 60000) {
+    history.push({ at: record.timestamp || now, label: eventLabel });
+  }
+  const merged = {
+    ...prev,
+    leadId,
+    customerUserId: record.userId && record.type !== "fixflow_status"
+      ? record.userId : (ff.customerUserId || prev.customerUserId || null),
+    status,
+    category: ff.category || prev.category || "自動門維修",
+    urgency: ff.urgency || prev.urgency || "medium",
+    emergency: Boolean(ff.emergency || prev.emergency),
+    info,
+    missing,
+    messages,
+    photoCount: Math.max(ff.photoCount || 0, prev.photoCount || 0),
+    createdAt: ff.createdAt || prev.createdAt || record.timestamp || now,
+    updatedAt: now,
+    completeAt: missing.length === 0
+      ? (prev.completeAt || record.timestamp || now)
+      : (prev.completeAt || null),
+    remindCount: prev.remindCount || 0,
+    lastRemindAt: prev.lastRemindAt || null,
+    remindFailures: prev.remindFailures || 0,
+    emailedStages: prev.emailedStages || [],
+    history: history.slice(-30),
+  };
+  merged.summary = fixflowRuleSummary(merged);
+  merged.summarySource = "rule";
+  return merged;
+}
+
+async function d1EnsureSchema(env) {
+  await env.DB.prepare(
+    "CREATE TABLE IF NOT EXISTS fixflow_cases (lead_id TEXT PRIMARY KEY, status TEXT, category TEXT, urgency TEXT, emergency INTEGER, company TEXT, phone TEXT, area TEXT, summary TEXT, data TEXT, created_at INTEGER, updated_at INTEGER)",
+  ).run();
+}
+
+async function storeFixflowCase(env, caseInfo) {
+  // D1 優先；失敗或沒 binding 退 KV，案件紀錄不能因儲存層掛掉而消失
+  if (env.DB) {
+    try {
+      await d1EnsureSchema(env);
+      const info = caseInfo.info || {};
+      await env.DB.prepare(
+        "INSERT INTO fixflow_cases (lead_id,status,category,urgency,emergency,company,phone,area,summary,data,created_at,updated_at) VALUES (?,?,?,?,?,?,?,?,?,?,?,?) "
+        + "ON CONFLICT(lead_id) DO UPDATE SET status=excluded.status,category=excluded.category,urgency=excluded.urgency,emergency=excluded.emergency,company=excluded.company,phone=excluded.phone,area=excluded.area,summary=excluded.summary,data=excluded.data,updated_at=excluded.updated_at",
+      ).bind(
+        caseInfo.leadId, caseInfo.status, caseInfo.category, caseInfo.urgency,
+        caseInfo.emergency ? 1 : 0, info.company || "", info.phone || "",
+        info.area || "", caseInfo.summary || "", JSON.stringify(caseInfo),
+        caseInfo.createdAt || 0, caseInfo.updatedAt || 0,
+      ).run();
+      // KV 索引同步一份給逾時提醒/每日彙總掃（既有路徑不動）
+      await env.QUEUE.put(`fixflow:case:${caseInfo.leadId}`, JSON.stringify(caseInfo), {
+        expirationTtl: FIXFLOW_RECORD_TTL_SECONDS,
+      }).catch(() => {});
+      return "d1";
+    } catch { /* 落到 KV */ }
+  }
+  await env.QUEUE.put(`fixflow:case:${caseInfo.leadId}`, JSON.stringify(caseInfo), {
+    expirationTtl: FIXFLOW_RECORD_TTL_SECONDS,
+  });
+  return "kv";
+}
+
+export async function loadFixflowCases(env) {
+  if (env.DB) {
+    try {
+      await d1EnsureSchema(env);
+      const { results } = await env.DB.prepare(
+        "SELECT data FROM fixflow_cases ORDER BY created_at DESC LIMIT 500",
+      ).all();
+      const cases = (results || []).map((r) => { try { return JSON.parse(r.data); } catch { return null; } })
+        .filter(Boolean);
+      if (cases.length) return cases;
+    } catch { /* 落到 KV */ }
+  }
+  const listed = await env.QUEUE.list({ prefix: "fixflow:case:" }).catch(() => ({ keys: [] }));
+  const cases = [];
+  for (const { name } of listed.keys || []) {
+    const raw = await env.QUEUE.get(name).catch(() => null);
+    if (!raw) continue;
+    try { cases.push(JSON.parse(raw)); } catch { /* 壞紀錄跳過 */ }
+  }
+  return cases.sort((a, b) => (b.createdAt || 0) - (a.createdAt || 0));
+}
+
+// AI 潤飾（選配）：有 key 才呼叫 OpenAI 相容 API；任何失敗回 null 用規則版。
+export async function aiPolishSummary(fetchImpl, env, caseInfo) {
+  const key = env.FIXFLOW_AI_API_KEY;
+  if (!key) return null;
+  const base = (env.FIXFLOW_AI_BASE_URL || "https://generativelanguage.googleapis.com/v1beta/openai").replace(/\/$/, "");
+  const model = env.FIXFLOW_AI_MODEL || "gemini-2.5-flash-lite";
+  let timer;
+  try {
+    const res = await Promise.race([
+      fetchImpl(`${base}/chat/completions`, {
+        method: "POST",
+        headers: { "Content-Type": "application/json", Authorization: `Bearer ${key}` },
+        body: JSON.stringify({
+          model,
+          messages: [
+            { role: "system", content: "你是自動門維修接單助理。依案件資料回 JSON：{\"summary\":\"一句話中文摘要\",\"category\":\"自動門維修|新裝估價|保養維護|產品詢價|緊急\"}。不要報價、不要承諾到場時間。" },
+            { role: "user", content: JSON.stringify({ messages: caseInfo.messages || [], info: caseInfo.info, missing: caseInfo.missing, ruleSummary: caseInfo.summary }) },
+          ],
+          temperature: 0.2,
+        }),
+      }),
+      new Promise((_, reject) => { timer = setTimeout(() => reject(new Error("ai timeout")), 8000); }),
+    ]);
+    if (!res || !res.ok) return null;
+    const body = await res.json().catch(() => null);
+    const text = body && body.choices && body.choices[0] && body.choices[0].message
+      ? body.choices[0].message.content : "";
+    const m = String(text || "").match(/\{[\s\S]*\}/);
+    if (!m) return null;
+    const parsed = JSON.parse(m[0]);
+    if (!parsed.summary) return null;
+    return { summary: String(parsed.summary).slice(0, 300), category: parsed.category || null };
+  } catch {
+    return null;
+  } finally {
+    clearTimeout(timer);
+  }
+}
+
+// 通知信（選配 Resend）：三個設定齊了才寄；回傳是否寄出，不丟例外。
+export async function sendFixflowEmail(fetchImpl, env, caseInfo, stage) {
+  const key = env.RESEND_API_KEY;
+  const to = env.FIXFLOW_NOTIFY_EMAIL;
+  const from = env.FIXFLOW_EMAIL_FROM;
+  if (!key || !to || !from) return false;
+  const head = stage === "emergency" ? "🚨 緊急案件" : stage === "complete" ? "✅ 資料齊全" : "🔔 新案件";
+  try {
+    const res = await fetchImpl("https://api.resend.com/emails", {
+      method: "POST",
+      headers: { "Content-Type": "application/json", Authorization: `Bearer ${key}` },
+      body: JSON.stringify({
+        from, to: [to],
+        subject: `【FixFlow ${head}】${caseInfo.leadId} ${caseInfo.category || ""}`,
+        text: `${caseInfo.summary}\n\n案件編號：${caseInfo.leadId}\n狀態：${caseInfo.status}\n客戶訊息：${(caseInfo.messages || []).join(" / ")}`,
+      }),
+    });
+    return Boolean(res && res.ok);
+  } catch {
+    return false;
+  }
+}
+
+// 同步單筆佇列紀錄進案件紀錄；成功且投遞已完成就 ack（刪佇列）。
+// 投遞 pending/failed 的新案只同步紀錄、不 ack，留給 redeliver 補送。
+export async function syncFixflowRecord(env, fetchImpl, key, record, now = Date.now(), opts = {}) {
+  if (!record || !["fixflow", "fixflow_photo", "fixflow_status"].includes(record.type)) {
+    return { synced: false, acked: false };
+  }
+  const leadId = record.fixflow && record.fixflow.leadId;
+  if (!leadId) return { synced: false, acked: false };
+  let existing = null;
+  try { existing = JSON.parse((await env.QUEUE.get(`fixflow:case:${leadId}`)) || "null"); } catch { existing = null; }
+  let merged = mergeFixflowCaseRecord(existing, record, now);
+  if (!merged) return { synced: false, acked: false };
+  const ai = await aiPolishSummary(fetchImpl, env, merged);
+  if (ai) {
+    merged = { ...merged, summary: ai.summary, summarySource: "ai",
+      ...(ai.category ? { category: ai.category } : {}) };
+  }
+  const stage = merged.emergency ? "emergency"
+    : (merged.missing || []).length === 0 ? "complete" : "new";
+  if (record.type === "fixflow" && !merged.emailedStages.includes(stage)) {
+    const sent = await sendFixflowEmail(fetchImpl, env, merged, stage);
+    if (sent) merged = { ...merged, emailedStages: [...merged.emailedStages, stage] };
+  }
+  const stored = await storeFixflowCase(env, merged);
+  // 即時同步只寫紀錄不 ack（opts.ack=false）：佇列紀錄留給 redeliver 補送
+  // 與診斷，cron 同步時才 ack。poller 已改為 FixFlow 不喚醒 agent。
+  const deliveryDone = opts.ack !== false && (record.type !== "fixflow"
+    || (record.fixflow && record.fixflow.delivery === "delivered"));
+  let acked = false;
+  if (deliveryDone && key) {
+    await env.QUEUE.delete(key).catch(() => {});
+    acked = true;
+  }
+  return { synced: true, acked, stored, leadId };
+}
+
+// cron 同步：掃佇列裡所有 FixFlow 紀錄同步＋ack（一般管家訊息不碰）。
+export async function syncFixflowQueue(env, fetchImpl = fetch, now = Date.now(), listedKeys = null) {
+  const result = { synced: 0, acked: 0 };
+  const listed = listedKeys || (await env.QUEUE.list().catch(() => ({ keys: [] }))).keys || [];
+  for (const { name } of listed) {
+    if (isInternalKey(name)) continue;
+    const raw = await env.QUEUE.get(name).catch(() => null);
+    if (!raw) continue;
+    let record;
+    try { record = JSON.parse(raw); } catch { continue; }
+    if (!["fixflow", "fixflow_photo", "fixflow_status"].includes(record.type)) continue;
+    try {
+      const r = await syncFixflowRecord(env, fetchImpl, name, record, now);
+      if (r.synced) result.synced++;
+      if (r.acked) result.acked++;
+    } catch { /* 單筆失敗下一輪 cron 再試，不擋其他案件 */ }
+  }
+  return result;
+}
+
+function escapeHtml(s) {
+  return String(s ?? "").replace(/[&<>"']/g, (c) => ({
+    "&": "&amp;", "<": "&lt;", ">": "&gt;", '"': "&quot;", "'": "&#39;",
+  }[c]));
+}
+
+function taipeiTimeText(ts) {
+  if (!ts) return "";
+  const d = new Date(ts + 8 * 60 * 60 * 1000);
+  const p = (n) => String(n).padStart(2, "0");
+  return `${d.getUTCMonth() + 1}/${d.getUTCDate()} ${p(d.getUTCHours())}:${p(d.getUTCMinutes())}`;
+}
+
+// 案件查詢頁（老闆用，token 連結授權）：手機版明亮大字、狀態篩選、搜尋。
+export function fixflowCasesPage(cases, { status = "", q = "", token = "" } = {}) {
+  const filtered = cases.filter((c) => {
+    if (status && c.status !== status) return false;
+    if (q) {
+      const hay = [c.leadId, c.category, c.summary, c.info && c.info.company,
+        c.info && c.info.phone, c.info && c.info.area].join(" ");
+      if (!hay.includes(q)) return false;
+    }
+    return true;
+  });
+  const chip = (label, value) => {
+    const active = status === value;
+    const href = `/fixflow/cases?key=${encodeURIComponent(token)}${value ? `&status=${encodeURIComponent(value)}` : ""}${q ? `&q=${encodeURIComponent(q)}` : ""}`;
+    return `<a class="chip${active ? " on" : ""}" href="${href}">${label}</a>`;
+  };
+  const statusColor = { "待處理": "#E65100", "已聯絡": "#1565C0", "已完成": "#06C755", "已關閉": "#888888" };
+  const cards = filtered.map((c) => {
+    const info = c.info || {};
+    const tel = telUri(info.phone);
+    const hist = (c.history || []).slice(-5).map((h) =>
+      `<div class="hist">${escapeHtml(taipeiTimeText(h.at))}　${escapeHtml(h.label)}</div>`).join("");
+    return `<section class="card">
+      <div class="row"><span class="lead">${escapeHtml(c.leadId)}</span>
+      <span class="badge" style="background:${statusColor[c.status] || "#666"}">${escapeHtml(c.status || "待處理")}</span></div>
+      <div class="cat">${escapeHtml(c.category || "")}${c.emergency ? "　🚨緊急" : c.urgency === "high" ? "　🔴急" : ""}　<span class="time">${escapeHtml(taipeiTimeText(c.createdAt))}</span></div>
+      <p class="summary">${escapeHtml(c.summary || "")}</p>
+      ${info.company ? `<div class="line">🏢 ${escapeHtml(info.company)}</div>` : ""}
+      ${info.area ? `<div class="line">📍 ${escapeHtml(info.area)}</div>` : ""}
+      ${info.preferredTime ? `<div class="line">🕐 ${escapeHtml(info.preferredTime)}</div>` : ""}
+      ${(c.photoCount || 0) > 0 ? `<div class="line">📷 照片 ${c.photoCount} 張（在 LINE 對話裡）</div>` : ""}
+      ${tel ? `<a class="call" href="${tel}">📞 ${escapeHtml(info.phone)}</a>` : ""}
+      ${hist ? `<details><summary>歷程</summary>${hist}</details>` : ""}
+    </section>`;
+  }).join("");
+  return `<!doctype html><html lang="zh-Hant"><head><meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>FixFlow 案件表</title><style>
+*{box-sizing:border-box}body{margin:0;font-family:-apple-system,"PingFang TC","Microsoft JhengHei",sans-serif;background:#F5F7FA;color:#111}
+header{background:#06C755;color:#fff;padding:18px 16px}h1{margin:0;font-size:28px}
+.sub{font-size:16px;opacity:.92;margin-top:4px}
+.bar{padding:14px 16px;display:flex;flex-wrap:wrap;gap:10px}
+.chip{font-size:19px;font-weight:700;padding:12px 20px;border-radius:999px;background:#fff;color:#333;text-decoration:none;border:2px solid #DCE3EA}
+.chip.on{background:#06C755;color:#fff;border-color:#06C755}
+form{padding:0 16px 14px;display:flex;gap:10px}
+input{flex:1;font-size:19px;padding:14px;border:2px solid #DCE3EA;border-radius:14px;min-width:0}
+button{font-size:19px;font-weight:700;padding:14px 22px;border:0;border-radius:14px;background:#1565C0;color:#fff}
+main{padding:0 16px 32px;display:grid;gap:14px}
+.card{background:#fff;border-radius:18px;padding:18px;box-shadow:0 2px 10px rgba(0,0,0,.06)}
+.row{display:flex;justify-content:space-between;align-items:center;gap:10px}
+.lead{font-size:24px;font-weight:800;word-break:break-all}
+.badge{color:#fff;font-size:16px;font-weight:700;padding:6px 14px;border-radius:999px;white-space:nowrap}
+.cat{font-size:19px;font-weight:700;margin-top:8px}.time{color:#888;font-weight:400;font-size:16px}
+.summary{font-size:18px;line-height:1.55;margin:10px 0}
+.line{font-size:18px;margin-top:6px}
+.call{display:block;margin-top:14px;background:#06C755;color:#fff;text-align:center;font-size:22px;font-weight:800;padding:16px;border-radius:14px;text-decoration:none}
+details{margin-top:12px;font-size:16px;color:#555}summary{font-size:17px;font-weight:700;cursor:pointer}
+.hist{margin-top:6px}.empty{font-size:20px;text-align:center;color:#777;padding:40px 0}
+</style></head><body>
+<header><h1>📋 FixFlow 案件表</h1><div class="sub">共 ${filtered.length} 件（全部 ${cases.length} 件）</div></header>
+<nav class="bar">${chip("全部", "")}${chip("🟠 待處理", "待處理")}${chip("🔵 已聯絡", "已聯絡")}${chip("🟢 已完成", "已完成")}</nav>
+<form method="get" action="/fixflow/cases">
+<input type="hidden" name="key" value="${escapeHtml(token)}">
+${status ? `<input type="hidden" name="status" value="${escapeHtml(status)}">` : ""}
+<input name="q" value="${escapeHtml(q)}" placeholder="搜尋電話 / 公司 / 編號">
+<button type="submit">搜尋</button></form>
+<main>${cards || '<div class="empty">沒有符合的案件</div>'}</main>
+</body></html>`;
+}
+
 // ---------- FixFlow 逾時提醒＋每日彙總（cron 每 5 分鐘） ----------
 // 純腳本掃 KV 案件索引，不喚醒 AI。KV 成本：list 288/日（免費 1,000/日，
 // 加上 poller full 自我修復約 288/日仍在額度內），案件 get 只在有索引時。
 export async function handleScheduled(env, fetchImpl = fetch, now = Date.now(), opts = {}) {
   const result = { checked: 0, reminded: [], dailySent: false, unhandled: 0, dryRun: Boolean(opts.dryRun) };
-  const [listed, ownerId, sheetUrl] = await Promise.all([
-    env.QUEUE.list({ prefix: "fixflow:case:" }).catch(() => ({ keys: [] })),
+  // 後台獨立化：cron 先把佇列 FixFlow 紀錄同步進案件紀錄並 ack（不靠 Muse），
+  // 再掃案件索引做逾時提醒/每日彙總。一次 list 全用，省 KV list 額度。
+  const allListed = await env.QUEUE.list().catch(() => ({ keys: [] }));
+  if (!opts.dryRun) {
+    result.sync = await syncFixflowQueue(env, fetchImpl, now, allListed.keys || [])
+      .catch(() => ({ synced: 0, acked: 0 }));
+  }
+  const [ownerId, sheetUrlRaw, casesUrlRaw] = await Promise.all([
     env.QUEUE.get(FIXFLOW_OWNER_KEY).catch(() => null),
     env.QUEUE.get(FIXFLOW_SHEET_URL_KEY).catch(() => null),
+    env.QUEUE.get(FIXFLOW_CASES_URL_KEY).catch(() => null),
   ]);
+  const sheetUrl = casesUrlRaw || sheetUrlRaw;
+  const listed = { keys: (allListed.keys || []).filter((k) => k.name.startsWith("fixflow:case:")) };
   const cases = [];
   for (const { name } of listed.keys || []) {
     if (!name.startsWith("fixflow:case:")) continue;
@@ -1018,7 +1387,7 @@ export async function handleRequest(request, env, fetchImpl = fetch, ctx = null)
   const path = url.pathname;
 
   if (path === "/health" && request.method === "GET") {
-    return jsonResponse({ ok: true, fixflow: "demo-autodoor-fastdeliver-2026-12-28" });
+    return jsonResponse({ ok: true, fixflow: "demo-autodoor-backend-2026-12-28" });
   }
 
   // FixFlow 老闆通知對象：存 KV，不寫死在公開 repo；示範期設使用者本人
@@ -1228,6 +1597,52 @@ export async function handleRequest(request, env, fetchImpl = fetch, ctx = null)
     });
   }
 
+  // FixFlow 案件查詢頁（老闆用）：token 連結授權，不公開客戶電話。
+  // POST /fixflow/cases-token（Bearer）產生/輪替 token 並回案件頁路徑；
+  // 之後把完整連結存 KV fixflow:casesUrl，老闆卡「📋 案件表」就連這頁。
+  if (path === "/fixflow/cases-token" && request.method === "POST") {
+    if (!isAuthorized(request, env)) return jsonResponse({ error: "unauthorized" }, 401);
+    const bytes = new Uint8Array(24);
+    crypto.getRandomValues(bytes);
+    const token = [...bytes].map((b) => b.toString(16).padStart(2, "0")).join("");
+    await env.QUEUE.put(FIXFLOW_CASES_TOKEN_KEY, token);
+    return jsonResponse({ ok: true, path: `/fixflow/cases?key=${token}` });
+  }
+  if (path === "/fixflow/cases-url" && request.method === "POST") {
+    if (!isAuthorized(request, env)) return jsonResponse({ error: "unauthorized" }, 401);
+    let body;
+    try { body = await request.json(); } catch { return jsonResponse({ error: "invalid json" }, 400); }
+    const casesUrl = validSheetUrl(body.url);
+    if (!casesUrl) return jsonResponse({ error: "valid https url is required" }, 400);
+    await env.QUEUE.put(FIXFLOW_CASES_URL_KEY, casesUrl);
+    return jsonResponse({ ok: true });
+  }
+  if (path === "/fixflow/cases" && request.method === "GET") {
+    const key = url.searchParams.get("key") || "";
+    const stored = await env.QUEUE.get(FIXFLOW_CASES_TOKEN_KEY).catch(() => null);
+    if (!stored || !timingSafeEqual(key, stored)) {
+      return new Response("連結無效或已輪替，請從老闆通知卡的「📋 案件表」重新開啟。",
+        { status: 401, headers: { "Content-Type": "text/plain; charset=utf-8" } });
+    }
+    const cases = await loadFixflowCases(env);
+    const html = fixflowCasesPage(cases, {
+      status: url.searchParams.get("status") || "",
+      q: (url.searchParams.get("q") || "").slice(0, 60),
+      token: key,
+    });
+    return new Response(html, { headers: { "Content-Type": "text/html; charset=utf-8", "Cache-Control": "no-store" } });
+  }
+  // 後台獨立化手動同步（Bearer）：cron 每 5 分鐘自動跑，這支給驗證用
+  if (path === "/fixflow/sync" && request.method === "POST") {
+    if (!isAuthorized(request, env)) return jsonResponse({ error: "unauthorized" }, 401);
+    const result = await syncFixflowQueue(env, fetchImpl);
+    const cases = await loadFixflowCases(env);
+    return jsonResponse({ ok: true, ...result, cases: cases.length,
+      storage: env.DB ? "d1-or-kv" : "kv",
+      aiConfigured: Boolean(env.FIXFLOW_AI_API_KEY),
+      emailConfigured: Boolean(env.RESEND_API_KEY && env.FIXFLOW_NOTIFY_EMAIL && env.FIXFLOW_EMAIL_FROM) });
+  }
+
   if (path === "/webhook" && request.method === "POST") {
     const bodyText = await request.text();
     const signature = request.headers.get("X-Line-Signature");
@@ -1308,7 +1723,10 @@ export async function handleRequest(request, env, fetchImpl = fetch, ctx = null)
           }), { expirationTtl: QUEUE_TTL_SECONDS });
           accepted++;
           await sendReply(fetchImpl, env, event.replyToken, `${newStatus === "已完成" ? "✔" : "✅"} 已標記案件 ${leadId}「${newStatus}」，案件表會同步更新，不會再提醒。`);
-          await markPending(env);
+          scheduleBackground((async () => {
+            const raw = await env.QUEUE.get(key).catch(() => null);
+            if (raw) { try { await syncFixflowRecord(env, fetchImpl, key, JSON.parse(raw), Date.now(), { ack: false }); } catch { /* cron 再同步 */ } }
+          })());
           continue;
         }
         const key = `${event.timestamp || Date.now()}-pb-${parsed.action}-${parsed.id || "noid"}`;
@@ -1468,6 +1886,7 @@ export async function handleRequest(request, env, fetchImpl = fetch, ctx = null)
             fallbackPush: { ok: fallbackResult.ok, status: fallbackResult.status, error: fallbackResult.error, attempts: fallbackResult.attempts },
           }),
         ]);
+        scheduleBackground(syncFixflowRecord(env, fetchImpl, queueKey(event), record, Date.now(), { ack: false }).catch(() => {}));
         continue;
       }
       if (!shouldAccept(event)) continue; // 沒 @ 的群組訊息：丟棄、不儲存
@@ -1610,7 +2029,13 @@ export async function handleRequest(request, env, fetchImpl = fetch, ctx = null)
             seenKey ? env.QUEUE.put(seenKey, "1", { expirationTtl: QUEUE_TTL_SECONDS }).catch(() => {}) : Promise.resolve(),
           ]);
           })();
-          scheduleBackground(Promise.all([deliverPromise, statePromise]));
+          scheduleBackground(Promise.all([deliverPromise, statePromise]).then(async () => {
+            // 後台獨立化：投遞後立刻同步案件紀錄＋ack，不等 cron、不靠 Muse hook
+            const raw = await env.QUEUE.get(queueKey(event)).catch(() => null);
+            if (raw) {
+              try { await syncFixflowRecord(env, fetchImpl, queueKey(event), JSON.parse(raw), Date.now(), { ack: false }); } catch { /* cron 會再同步 */ }
+            }
+          }));
           continue;
         }
       }

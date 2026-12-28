@@ -17,3 +17,10 @@ binding = "QUEUE"
 # FixFlow 逾時提醒＋每日彙總：每 5 分鐘掃案件索引（UTC 排程，程式內換算台北時間）
 [triggers]
 crons = ["*/5 * * * *"]
+
+# FixFlow 案件紀錄 D1（後台獨立化）：不寫 database_id，部署時 Wrangler
+# automatic provisioning 自動建立並綁定（同 KV 做法）。程式有 KV 備援，
+# D1 沒建起來也不會卡接單。免費額度：5GB、每日讀 500 萬列/寫 10 萬列。
+[[d1_databases]]
+binding = "DB"
+database_name = "fixflow-cases"

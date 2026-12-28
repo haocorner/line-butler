@@ -96,3 +96,46 @@ OA 回應設定維持：聊天關、Webhook 開、自動回應關、歡迎訊息
 `POST /fixflow/richmenu`（Bearer），Worker 用既有 LINE token 建選單→上傳→設預設；
 `GET /fixflow/richmenu` 查目前預設。選單常駐下方與快速回覆共存；
 示範期與管家共用同一 OA，管家使用時選單也在，正式交付店家 OA 即為店家選單。
+
+## 後台獨立化（2026-12-28 使用者拍板先做）
+
+背景整理不再靠 Muse hook：Worker 自己同步案件紀錄、產生摘要、
+（有設定才）寄通知信，cron 每 5 分鐘同步佇列並 ack；投遞後也即時同步
+紀錄（ack 留給 cron，投遞未完成不 ack、留給 redeliver 補送）。
+本機 poller 已改為 FixFlow 紀錄不喚醒 agent（只做 redeliver 監控），
+一般管家訊息維持原 hook。Google Sheet 降為選配鏡像，不再是必要路徑。
+
+- **案件紀錄**：D1 binding `DB`（wrangler.toml 不寫 database_id，部署時
+  automatic provisioning 自動建立；免費額度 5GB、每日讀 500 萬列/寫 10 萬列）。
+  沒 D1 或 D1 失敗自動退 KV `fixflow:case:<leadId>`（完整欄位＋狀態歷程，
+  TTL 180 天）。`POST /fixflow/sync`（Bearer）手動同步並回儲存層與設定狀態。
+- **案件查詢頁**：`GET /fixflow/cases?key=<token>`，手機版明亮大字、
+  狀態篩選（待處理/已聯絡/已完成）、搜尋電話/公司/編號、點電話撥號。
+  `POST /fixflow/cases-token`（Bearer）產生/輪替 token；
+  `POST /fixflow/cases-url {url}` 把完整連結存 KV，老闆卡「📋 案件表」
+  優先連這頁（沒設定才用舊 Sheet 連結）。客戶卡絕不放此連結。
+- **摘要**：規則版組句（分類/狀況/公司/地點/電話/缺項/狀態），不靠 key
+  也完整。選配 AI：在 Cloudflare 後台 Variables and Secrets 填
+  `FIXFLOW_AI_API_KEY`（secret）後，背景用 OpenAI 相容 API 潤飾摘要＋
+  核對分類，失敗退規則版。預設 Gemini 2.5 Flash-Lite
+  （`FIXFLOW_AI_MODEL`、`FIXFLOW_AI_BASE_URL` 可改，換 OpenAI 相容服務不用改程式）。
+- **通知信**：選配 Resend，填齊 `RESEND_API_KEY`（secret）＋
+  `FIXFLOW_NOTIFY_EMAIL`＋`FIXFLOW_EMAIL_FROM` 才寄新案/齊全/緊急通知，
+  每案每階段只寄一次；沒設定不寄也不卡（老闆 LINE 推播是主通知）。
+
+### 每家店交付設定清單（模組手冊雛形）
+
+1. 店家 LINE 官方帳號開 Messaging API；Webhook 指到
+   `https://<worker 網址>/webhook`；回應設定：聊天關、Webhook 開、
+   自動回應關、歡迎訊息關。
+2. Cloudflare Worker secrets：`LINE_CHANNEL_SECRET`、
+   `LINE_CHANNEL_ACCESS_TOKEN`、`QUEUE_TOKEN`（後台填，不經聊天）。
+3. 店家設定：`POST /fixflow/shop {phone}` 店家電話；
+   `POST /fixflow/owner {userId}` 老闆 LINE 綁定（通知推給誰）；
+   圖文選單換店家圖與項目（`POST /fixflow/richmenu`）。
+4. 案件頁：`POST /fixflow/cases-token` 產生 token →
+   `POST /fixflow/cases-url` 存完整連結，老闆卡按鈕自動連案件頁。
+5. 選配：`FIXFLOW_AI_API_KEY`（AI 摘要）、Resend 三設定（通知信）、
+   Google Sheet 連結（`POST /fixflow/sheet`，鏡像用）。
+6. 驗證：`/health` 新版、傳測試新案秒回＋老闆卡、點案件表開查詢頁、
+   `POST /fixflow/sync` 回 synced/acked 與設定狀態。
