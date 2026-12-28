@@ -96,9 +96,12 @@ OA 回應設定維持：聊天關、Webhook 開、自動回應關、歡迎訊息
 開案件（分類經測試驗證）。公司介紹直接開官網產品介紹頁
 （`POST /fixflow/website {url}` 存 KV `fixflow:websiteUrl` 可換店家產品頁，
 只收 https，沒設定用示範 https://m.auto-door.com.tw/shop.php；換連結後重跑
-setup 腳本更新預設選單，舊選單自動清理）。簡易排除 postback 回基礎判斷卡
+setup 腳本更新預設選單，舊選單自動清理）。簡易排除 postback 回附圖回覆：步驟圖（1080x1540，
+`../rich-menu/make-troubleshoot.py` 產生、128 色內嵌 base64，Worker 公開供圖
+`GET /fixflow/troubleshoot.png`，不用圖床不會過期）＋基礎判斷文字卡
 （感應不到/門卡住異音/門不關/遙控沒反應/停電五種狀況＋安全提醒，
-「還是不行，登記維修」一鍵開維修案件；打字「簡易排除」也通，不建案不併案）。
+「還是不行，登記維修」一鍵開維修案件；打字「簡易排除」也通，不建案不併案；
+圖被拒自動退回只送文字卡）。
 聯絡撥號示範店家。保養/詢價/估價不在選單格，關鍵字仍可建案不消失。圖片由 `../rich-menu/make-rich-menu.py` 產生，
 `../rich-menu/setup-fixflow-rich-menu.py` 把圖片傳給 Worker
 `POST /fixflow/richmenu`（Bearer），Worker 用既有 LINE token 建選單→上傳→設預設；

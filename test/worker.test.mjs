@@ -160,7 +160,7 @@ test("/push：需 Bearer，呼叫 LINE push API 並回傳結果", async () => {
 test("/health：免授權回 ok，不洩漏設定", async () => {
   const res = await handleRequest(new Request("https://w/health"), mockEnv(mockKV()));
   assert.equal(res.status, 200);
-  assert.deepEqual(await res.json(), { ok: true, fixflow: "demo-autodoor-menu2-2026-12-28" });
+  assert.deepEqual(await res.json(), { ok: true, fixflow: "demo-autodoor-menu3-2026-12-28" });
 });
 
 test("/queue：沒訊息時不呼叫 KV list（省免費額度）；ack 不撤旗標、旗標夠舊才撤", async () => {
@@ -1655,11 +1655,44 @@ test("簡易排除：postback 與打字都回基礎判斷卡、不建案不進�
   assert.equal(r1.res.status, 200);
   assert.equal(kv.store.size, 0);
   const replyBody = JSON.parse(r1.calls[0].opts.body);
-  assert.equal(replyBody.messages[0].type, "flex");
+  assert.equal(replyBody.messages[0].type, "image");
+  assert.equal(replyBody.messages[0].originalContentUrl,
+    "https://worker.example/fixflow/troubleshoot.png");
+  assert.equal(replyBody.messages[0].previewImageUrl,
+    replyBody.messages[0].originalContentUrl);
+  assert.equal(replyBody.messages[1].type, "flex");
   assert.ok(JSON.stringify(replyBody).includes("簡易排除"));
   assert.ok(JSON.stringify(replyBody).includes("還是不行，登記維修"));
   const r2 = await postWebhook(env, [textEvent({ text: "簡易排除", id: "ts2" })]);
   assert.equal(r2.res.status, 200);
   assert.equal(kv.store.size, 0);
   assert.ok(JSON.stringify(JSON.parse(r2.calls[0].opts.body)).includes("感應不到人"));
+});
+
+test("簡易排除附圖：Worker 供圖端點回 PNG、圖失敗退文字卡", async () => {
+  const { sendTroubleshootReply } = await import("../worker.js");
+  const kv = mockKV();
+  const env = mockEnv(kv);
+  const imgRes = await handleRequest(
+    new Request("https://worker.example/fixflow/troubleshoot.png"), env, async () => new Response("{}"));
+  assert.equal(imgRes.status, 200);
+  assert.equal(imgRes.headers.get("content-type"), "image/png");
+  const bytes = new Uint8Array(await imgRes.arrayBuffer());
+  assert.deepEqual([...bytes.slice(0, 4)], [0x89, 0x50, 0x4e, 0x47]);
+  assert.ok(bytes.length > 10000 && bytes.length < 1000000);
+  // 第一次（圖＋卡）被拒 → 退回只送文字卡
+  const bodies = [];
+  let n = 0;
+  const fetchImpl = async (url, opts) => {
+    bodies.push(JSON.parse(opts.body));
+    n++;
+    return new Response("{}", { status: n === 1 ? 400 : 200 });
+  };
+  const r = await sendTroubleshootReply(fetchImpl, env, "rt-x",
+    "https://worker.example", "04-2291-1234");
+  assert.deepEqual(r, { ok: true, fallback: true });
+  assert.equal(bodies[0].messages[0].type, "image");
+  assert.equal(bodies[1].messages.length, 1);
+  assert.equal(bodies[1].messages[0].type, "flex");
+  assert.ok(JSON.stringify(bodies[1]).includes("還是不行，登記維修"));
 });
