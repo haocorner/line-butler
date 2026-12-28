@@ -146,3 +146,12 @@ setup 腳本更新預設選單，舊選單自動清理），聯絡撥號示範�
    Google Sheet 連結（`POST /fixflow/sheet`，鏡像用）。
 6. 驗證：`/health` 新版、傳測試新案秒回＋老闆卡、點案件表開查詢頁、
    `POST /fixflow/sync` 回 synced/acked 與設定狀態。
+
+### 清除測試案件記錄
+
+`POST /fixflow/purge-records`（Bearer，body 必須帶
+`{"confirm":"DELETE_FIXFLOW_RECORDS"}`）清除 D1 案件、KV 案件索引/
+open/last/pending-photos/seen/seq/daily/diag 與佇列 FixFlow 紀錄，
+案件序號歸零。保留老闆綁定、店家電話、案件表/官網連結、案件頁
+token/連結、圖文選單與一般管家佇列；未知 `fixflow:*` key 保留並回報。
+本機 client：`python3 ../line_butler_client.py purge-fixflow-records`。

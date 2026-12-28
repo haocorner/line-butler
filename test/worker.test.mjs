@@ -160,7 +160,7 @@ test("/push：需 Bearer，呼叫 LINE push API 並回傳結果", async () => {
 test("/health：免授權回 ok，不洩漏設定", async () => {
   const res = await handleRequest(new Request("https://w/health"), mockEnv(mockKV()));
   assert.equal(res.status, 200);
-  assert.deepEqual(await res.json(), { ok: true, fixflow: "demo-autodoor-website-2026-12-28" });
+  assert.deepEqual(await res.json(), { ok: true, fixflow: "demo-autodoor-purge-2026-12-28" });
 });
 
 test("/queue：沒訊息時不呼叫 KV list（省免費額度）；ack 不撤旗標、旗標夠舊才撤", async () => {
@@ -1532,4 +1532,93 @@ test("後台獨立化：D1 binding 存在時寫 D1，失敗退 KV", async () => 
   const r = await syncFixflowQueue(env, async () => new Response("{}", { status: 200 }), 1797660060000);
   assert.equal(r.synced, 1);
   assert.ok(rows.some((x) => /INSERT INTO fixflow_cases/.test(x.sql)));
+});
+
+test("清除測試記錄：只刪 FixFlow 案件狀態，保留設定與管家佇列", async () => {
+  const kv = mockKV();
+  const preserved = {
+    "fixflow:owner": "U-owner",
+    "fixflow:shopPhone": "04-2291-1234",
+    "fixflow:sheetUrl": "https://example.com/sheet",
+    "fixflow:websiteUrl": "https://example.com",
+    "fixflow:casesUrl": "https://worker.example/fixflow/cases?key=test",
+    "fixflow:casesToken": "test-token",
+    "fixflow:richMenuId": "richmenu-test",
+    "fixflow:unknown-setting": "keep-me",
+  };
+  for (const [k, v] of Object.entries(preserved)) kv.store.set(k, v);
+  kv.store.set("fixflow:case:FF-20261228-001", JSON.stringify({ leadId: "FF-20261228-001" }));
+  kv.store.set("fixflow:open:U123", JSON.stringify({ leadId: "FF-20261228-001" }));
+  kv.store.set("fixflow:last:U123", JSON.stringify({ leadId: "FF-20261228-001" }));
+  kv.store.set("fixflow:pending-photos:U123", "[]");
+  kv.store.set("fixflow:seen:event-1", "1");
+  kv.store.set("fixflow:seq:20261228", "11");
+  kv.store.set("fixflow:daily:20261228", "1");
+  kv.store.set("fixflow:diag", JSON.stringify([{ leadId: "FF-20261228-001" }]));
+  kv.store.set("__pending__", String(Date.now()));
+  kv.store.set("1000-fixflow", JSON.stringify({ type: "fixflow", fixflow: { leadId: "FF-20261228-001" } }));
+  kv.store.set("1001-photo", JSON.stringify({ type: "fixflow_photo", fixflow: { leadId: "FF-20261228-001" } }));
+  kv.store.set("1002-butler", JSON.stringify({ type: "message", text: "明天提醒我" }));
+
+  const sql = [];
+  const env = { ...mockEnv(kv), DB: { prepare(statement) {
+    sql.push(statement);
+    return {
+      bind() { return this; },
+      async first() { return { n: 3 }; },
+      async run() { return { success: true }; },
+      async all() { return { results: [] }; },
+    };
+  } } };
+  const auth = { Authorization: `Bearer ${QUEUE_TOKEN}`, "Content-Type": "application/json" };
+
+  const noConfirm = await handleRequest(new Request("https://worker.example/fixflow/purge-records", {
+    method: "POST", headers: auth, body: JSON.stringify({}),
+  }), env, async () => new Response("{}"));
+  assert.equal(noConfirm.status, 400);
+  assert.equal(kv.store.has("fixflow:case:FF-20261228-001"), true);
+
+  const res = await handleRequest(new Request("https://worker.example/fixflow/purge-records", {
+    method: "POST", headers: auth,
+    body: JSON.stringify({ confirm: "DELETE_FIXFLOW_RECORDS" }),
+  }), env, async () => new Response("{}"));
+  assert.equal(res.status, 200);
+  const body = await res.json();
+  assert.equal(body.ok, true);
+  assert.equal(body.deleted.queueRecords, 2);
+  assert.equal(body.deleted.d1Cases, 3);
+  assert.equal(body.deleted.kvCaseIndex, 1);
+  assert.equal(body.deleted.kvSeq, 1);
+  assert.equal(body.remainingCases, 0);
+  assert.equal(body.remainingFixflowQueue, 0);
+  assert.equal(body.remainingButlerQueue, 1);
+  assert.deepEqual(body.unknownPreserved, ["fixflow:unknown-setting"]);
+  assert.ok(sql.some((s) => /DELETE FROM fixflow_cases/.test(s)));
+  for (const [k, v] of Object.entries(preserved)) assert.equal(kv.store.get(k), v);
+  assert.equal(kv.store.has("1002-butler"), true);
+  assert.equal(kv.store.has("__pending__"), true); // 管家佇列還在，旗標保留
+  for (const k of [
+    "fixflow:case:FF-20261228-001", "fixflow:open:U123", "fixflow:last:U123",
+    "fixflow:pending-photos:U123", "fixflow:seen:event-1",
+    "fixflow:seq:20261228", "fixflow:daily:20261228", "fixflow:diag",
+    "1000-fixflow", "1001-photo",
+  ]) assert.equal(kv.store.has(k), false, k);
+});
+
+test("緊急卡片：分類與急迫標籤不重複顯示「緊急」", () => {
+  const info = { company: "範例門市", area: "台中市北屯區", phone: "0912345678",
+    preferredTime: "明天下午", doorType: "自動門", symptom: "夾到人" };
+  const customer = fixflowCustomerCard({ leadId: "FF-20261228-011", isNew: false,
+    category: "緊急", urgency: "high", emergency: true, safety: "先切電源",
+    info, missing: [], shopPhone: "04-2291-1234" });
+  const owner = fixflowOwnerCard({ leadId: "FF-20261228-011", isNew: false,
+    category: "緊急", urgency: "high", emergency: true,
+    info, missing: [], text: "自動門夾到人" });
+  for (const card of [customer, owner]) {
+    const label = card.contents.body.contents[0].text;
+    assert.equal(label, "🚨 緊急");
+    assert.doesNotMatch(label, /緊急.*緊急/);
+  }
+  assert.doesNotMatch(fixflowRuleSummary({ category: "緊急", emergency: true,
+    urgency: "high", info, missing: [], status: "待處理" }), /緊急（緊急）/);
 });

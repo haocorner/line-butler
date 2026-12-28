@@ -426,11 +426,17 @@ function urgencyLabel(urgency, emergency) {
   return emergency ? "🚨 緊急" : urgency === "high" ? "🔴 急迫度高" : "🟡 一般";
 }
 
+function categoryUrgencyText(category, urgency, emergency) {
+  // 分類本身就是「緊急」時不要再疊一次急迫標籤（避免「緊急 🚨 緊急」）
+  if (emergency && category === "緊急") return urgencyLabel(urgency, emergency);
+  return `${category}　${urgencyLabel(urgency, emergency)}`;
+}
+
 // 客戶案件卡片：編號大字、分類急迫色標、缺項清單、打給店家/傳照片按鈕
 export function fixflowCustomerCard({ leadId, isNew, category, urgency, emergency, safety, info, missing, shopPhone }) {
   const headerColor = emergency ? "#D32F2F" : urgency === "high" ? "#E65100" : "#06C755";
   const body = [
-    { type: "text", text: `${category}　${urgencyLabel(urgency, emergency)}`, size: "lg", weight: "bold", color: headerColor, wrap: true },
+    { type: "text", text: categoryUrgencyText(category, urgency, emergency), size: "lg", weight: "bold", color: headerColor, wrap: true },
   ];
   if (emergency && safety) {
     body.push({ type: "text", text: `⚠️ ${safety}`, size: "lg", weight: "bold", color: "#D32F2F", wrap: true, margin: "md" });
@@ -478,7 +484,7 @@ export function fixflowOwnerCard({ leadId, isNew, category, urgency, emergency, 
   const headerColor = emergency ? "#D32F2F" : isNew ? "#E65100" : "#06C755";
   const title = titleOverride || (emergency ? "🚨 緊急案件" : isNew ? "🔔 新案件" : "✅ 資料齊全");
   const body = [
-    { type: "text", text: `${category}　${urgencyLabel(urgency, emergency)}`, size: "lg", weight: "bold", color: headerColor, wrap: true },
+    { type: "text", text: categoryUrgencyText(category, urgency, emergency), size: "lg", weight: "bold", color: headerColor, wrap: true },
   ];
   if (info.company) body.push(flexRow("公司/門市", info.company));
   if (info.doorType || info.symptom) body.push(flexRow("狀況", [info.doorType, info.symptom].filter(Boolean).join(" ")));
@@ -765,7 +771,7 @@ export const FIXFLOW_RECORD_TTL_SECONDS = 180 * 24 * 60 * 60;
 export function fixflowRuleSummary(c) {
   const info = c.info || {};
   const bits = [];
-  bits.push(`${c.category || "自動門維修"}${c.emergency ? "（緊急）" : c.urgency === "high" ? "（急迫度高）" : ""}`);
+  bits.push(c.emergency && c.category === "緊急" ? "緊急" : `${c.category || "自動門維修"}${c.emergency ? "（緊急）" : c.urgency === "high" ? "（急迫度高）" : ""}`);
   const cond = [info.doorType, info.symptom].filter(Boolean).join(" ");
   if (cond) bits.push(cond);
   if (info.company) bits.push(info.company);
@@ -888,6 +894,156 @@ export async function loadFixflowCases(env) {
     } catch { /* D1 掛了用 KV */ }
   }
   return [...byId.values()].sort((a, b) => (b.createdAt || 0) - (a.createdAt || 0));
+}
+
+// 清除 FixFlow 測試案件記錄（2026-12-28 使用者確認）：只刪案件/佇列/診斷/
+// 序號等記錄狀態，保留老闆綁定、店家電話、案件表/官網連結、案件頁 token、
+// 圖文選單 id 與一般管家佇列。未知 fixflow:* key 一律保留並回報，避免誤刪設定。
+export const FIXFLOW_PRESERVED_KEYS = [
+  FIXFLOW_OWNER_KEY,
+  FIXFLOW_SHOP_PHONE_KEY,
+  FIXFLOW_SHEET_URL_KEY,
+  FIXFLOW_WEBSITE_URL_KEY,
+  FIXFLOW_CASES_URL_KEY,
+  FIXFLOW_CASES_TOKEN_KEY,
+  "fixflow:richMenuId",
+];
+
+const FIXFLOW_RECORD_KEY_PREFIXES = [
+  "fixflow:case:",
+  "fixflow:open:",
+  "fixflow:last:",
+  "fixflow:pending-photos:",
+  "fixflow:seen:",
+  "fixflow:seq:",
+  "fixflow:daily:",
+];
+
+async function listAllKvKeys(env) {
+  const names = [];
+  let cursor;
+  do {
+    const page = await env.QUEUE.list({ limit: 1000, ...(cursor ? { cursor } : {}) });
+    for (const key of page.keys || []) names.push(key.name);
+    cursor = page.list_complete === false ? page.cursor : null;
+  } while (cursor);
+  return names;
+}
+
+export async function purgeFixflowRecords(env) {
+  const preserved = new Set(FIXFLOW_PRESERVED_KEYS);
+  const beforeNames = await listAllKvKeys(env);
+  const preservedBefore = Object.fromEntries(
+    FIXFLOW_PRESERVED_KEYS.map((name) => [name, beforeNames.includes(name)]),
+  );
+
+  // 先確認 D1 可讀，避免刪到一半才發現案件紀錄刪不掉。
+  let d1CasesBefore = null;
+  if (env.DB) {
+    await d1EnsureSchema(env);
+    const row = await env.DB.prepare("SELECT COUNT(*) AS n FROM fixflow_cases").first();
+    d1CasesBefore = Number(row && row.n) || 0;
+  }
+
+  const deleted = {
+    queueRecords: 0,
+    kvCaseIndex: 0,
+    kvOpen: 0,
+    kvLast: 0,
+    kvPendingPhotos: 0,
+    kvSeen: 0,
+    kvSeq: 0,
+    kvDaily: 0,
+    kvDiag: 0,
+    d1Cases: 0,
+    pendingFlag: 0,
+  };
+  const unknownPreserved = [];
+  let remainingButlerQueue = 0;
+
+  // 先刪佇列 FixFlow 紀錄，避免 cron 在清除途中又同步回案件紀錄。
+  for (const name of beforeNames) {
+    if (isInternalKey(name)) continue;
+    const raw = await env.QUEUE.get(name).catch(() => null);
+    if (raw == null) continue;
+    let record = null;
+    try { record = JSON.parse(raw); } catch { record = null; }
+    const isFixflow = Boolean(record && (
+      ["fixflow", "fixflow_photo", "fixflow_status"].includes(record.type)
+      || record.fixflow
+    ));
+    if (isFixflow) {
+      await env.QUEUE.delete(name);
+      deleted.queueRecords++;
+    } else {
+      remainingButlerQueue++;
+    }
+  }
+
+  if (env.DB) {
+    await env.DB.prepare("DELETE FROM fixflow_cases").run();
+    deleted.d1Cases = d1CasesBefore;
+  }
+
+  const categoryByPrefix = [
+    ["fixflow:case:", "kvCaseIndex"],
+    ["fixflow:open:", "kvOpen"],
+    ["fixflow:last:", "kvLast"],
+    ["fixflow:pending-photos:", "kvPendingPhotos"],
+    ["fixflow:seen:", "kvSeen"],
+    ["fixflow:seq:", "kvSeq"],
+    ["fixflow:daily:", "kvDaily"],
+  ];
+  for (const name of beforeNames) {
+    if (preserved.has(name)) continue;
+    if (name === FIXFLOW_DIAG_KEY) {
+      await env.QUEUE.delete(name);
+      deleted.kvDiag++;
+      continue;
+    }
+    const category = categoryByPrefix.find(([prefix]) => name.startsWith(prefix));
+    if (category) {
+      await env.QUEUE.delete(name);
+      deleted[category[1]]++;
+    } else if (name.startsWith("fixflow:")) {
+      unknownPreserved.push(name);
+    }
+  }
+
+  // 佇列已無任何訊息才清 pending 旗標；有管家訊息就保留原狀態。
+  if (remainingButlerQueue === 0 && beforeNames.includes(PENDING_KEY)) {
+    await env.QUEUE.delete(PENDING_KEY);
+    deleted.pendingFlag = 1;
+  }
+
+  const afterNames = await listAllKvKeys(env);
+  let remainingFixflowQueue = 0;
+  for (const name of afterNames) {
+    if (isInternalKey(name)) continue;
+    const raw = await env.QUEUE.get(name).catch(() => null);
+    if (raw == null) continue;
+    try {
+      const record = JSON.parse(raw);
+      if (["fixflow", "fixflow_photo", "fixflow_status"].includes(record.type) || record.fixflow) {
+        remainingFixflowQueue++;
+      }
+    } catch { /* 非 JSON 視為一般佇列，不刪 */ }
+  }
+  const remainingCases = (await loadFixflowCases(env)).length;
+  const preservedAfter = Object.fromEntries(
+    FIXFLOW_PRESERVED_KEYS.map((name) => [name, afterNames.includes(name)]),
+  );
+
+  return {
+    ok: remainingCases === 0 && remainingFixflowQueue === 0,
+    deleted,
+    remainingCases,
+    remainingFixflowQueue,
+    remainingButlerQueue,
+    preservedBefore,
+    preservedAfter,
+    unknownPreserved,
+  };
 }
 
 // AI 潤飾（選配）：有 key 才呼叫 OpenAI 相容 API；任何失敗回 null 用規則版。
@@ -1048,7 +1204,7 @@ export function fixflowCasesPage(cases, { status = "", q = "", token = "" } = {}
     return `<section class="card">
       <div class="row"><span class="lead">${escapeHtml(c.leadId)}</span>
       <span class="badge" style="background:${statusColor[c.status] || "#666"}">${escapeHtml(c.status || "待處理")}</span></div>
-      <div class="cat">${escapeHtml(c.category || "")}${c.emergency ? "　🚨緊急" : c.urgency === "high" ? "　🔴急" : ""}　<span class="time">${escapeHtml(taipeiTimeText(c.createdAt))}</span></div>
+      <div class="cat">${escapeHtml(c.category || "")}${c.emergency && c.category !== "緊急" ? "　🚨緊急" : !c.emergency && c.urgency === "high" ? "　🔴急" : ""}　<span class="time">${escapeHtml(taipeiTimeText(c.createdAt))}</span></div>
       <p class="summary">${escapeHtml(c.summary || fixflowRuleSummary(c))}</p>
       ${info.company ? `<div class="line">🏢 ${escapeHtml(info.company)}</div>` : ""}
       ${info.area ? `<div class="line">📍 ${escapeHtml(info.area)}</div>` : ""}
@@ -1403,7 +1559,7 @@ export async function handleRequest(request, env, fetchImpl = fetch, ctx = null)
   const path = url.pathname;
 
   if (path === "/health" && request.method === "GET") {
-    return jsonResponse({ ok: true, fixflow: "demo-autodoor-website-2026-12-28" });
+    return jsonResponse({ ok: true, fixflow: "demo-autodoor-purge-2026-12-28" });
   }
 
   // FixFlow 老闆通知對象：存 KV，不寫死在公開 repo；示範期設使用者本人
@@ -1674,6 +1830,22 @@ export async function handleRequest(request, env, fetchImpl = fetch, ctx = null)
     });
     return new Response(html, { headers: { "Content-Type": "text/html; charset=utf-8", "Cache-Control": "no-store" } });
   }
+  // 清除 FixFlow 測試案件記錄（Bearer＋確認字串）：刪 D1/KV 案件、佇列
+  // FixFlow 紀錄、diag、序號與每日去重；保留設定/選單/token/管家佇列。
+  if (path === "/fixflow/purge-records" && request.method === "POST") {
+    if (!isAuthorized(request, env)) return jsonResponse({ error: "unauthorized" }, 401);
+    let body;
+    try { body = await request.json(); } catch { return jsonResponse({ error: "invalid json" }, 400); }
+    if (body.confirm !== "DELETE_FIXFLOW_RECORDS") {
+      return jsonResponse({ error: "confirm DELETE_FIXFLOW_RECORDS is required" }, 400);
+    }
+    try {
+      return jsonResponse(await purgeFixflowRecords(env));
+    } catch (e) {
+      return jsonResponse({ ok: false, error: String((e && e.message) || e).slice(0, 300) }, 500);
+    }
+  }
+
   // 後台獨立化手動同步（Bearer）：cron 每 5 分鐘自動跑，這支給驗證用
   if (path === "/fixflow/sync" && request.method === "POST") {
     if (!isAuthorized(request, env)) return jsonResponse({ error: "unauthorized" }, 401);
