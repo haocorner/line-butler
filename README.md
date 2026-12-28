@@ -32,7 +32,7 @@ Cloudflare Worker 接線生：接 LINE webhook、只收 1:1 或群組 @ 自己�
 1. Messaging API 已啟用（官方帳號「大拇哥管家」@350nrqny，2026-12-19）。
 2. 部署取得 workers.dev 網址後，回 manager.line.biz → 設定 → Messaging API：Webhook 網址填 `https://<worker 網址>/webhook` 並啟用 webhook（Developers Console 的 Messaging API 分頁也可填，按 Verify 應成功、開啟 Use webhook）。
 3. LINE Developers Console → channel → Messaging API 分頁：Allow bot to join group chats 開啟（要進家人群組必須開）。
-4. 關閉「自動回應訊息」與「加入好友的歡迎訊息」（manager.line.biz 回應設定，或 Developers Console 連結過去關），避免跟管家回覆打架。
+4. 回應設定維持 Bot 模式：**「聊天」關、Webhook 開、「自動回應訊息」關、「加入好友的歡迎訊息」關**（manager.line.biz 回應設定）。「聊天」打開＝手動聊天模式（標題顯示「此官方帳號由負責人員回覆訊息」），Messaging API 回覆會被擋/卡住，機器人秒回與推播都會失效（2026-12-28 FF-005/006 實測），不要打開。
 5. 個人 LINE 已加 @350nrqny 好友，先 1:1 傳一句測試；再把官方帳號拉進家人群組，@ 它交代一句測試。
 
 ## 額度注意
