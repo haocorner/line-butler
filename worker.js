@@ -885,7 +885,9 @@ export async function aiPolishSummary(fetchImpl, env, caseInfo) {
   const key = env.FIXFLOW_AI_API_KEY;
   if (!key) return null;
   const base = (env.FIXFLOW_AI_BASE_URL || "https://generativelanguage.googleapis.com/v1beta/openai").replace(/\/$/, "");
-  const model = env.FIXFLOW_AI_MODEL || "gemini-2.5-flash-lite";
+  // 預設新版 Flash-Lite：免費額度約 500 次/日（2.5 版僅約 20 次/日）；
+  // Google 不保證額度，以 AI Studio 專案頁為準。FIXFLOW_AI_MODEL 可覆蓋。
+  const model = env.FIXFLOW_AI_MODEL || "gemini-3.5-flash-lite";
   let timer;
   try {
     const res = await Promise.race([
@@ -1389,7 +1391,7 @@ export async function handleRequest(request, env, fetchImpl = fetch, ctx = null)
   const path = url.pathname;
 
   if (path === "/health" && request.method === "GET") {
-    return jsonResponse({ ok: true, fixflow: "demo-autodoor-backend-2026-12-28" });
+    return jsonResponse({ ok: true, fixflow: "demo-autodoor-aimodel-2026-12-28" });
   }
 
   // FixFlow 老闆通知對象：存 KV，不寫死在公開 repo；示範期設使用者本人

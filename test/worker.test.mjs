@@ -160,7 +160,7 @@ test("/push：需 Bearer，呼叫 LINE push API 並回傳結果", async () => {
 test("/health：免授權回 ok，不洩漏設定", async () => {
   const res = await handleRequest(new Request("https://w/health"), mockEnv(mockKV()));
   assert.equal(res.status, 200);
-  assert.deepEqual(await res.json(), { ok: true, fixflow: "demo-autodoor-backend-2026-12-28" });
+  assert.deepEqual(await res.json(), { ok: true, fixflow: "demo-autodoor-aimodel-2026-12-28" });
 });
 
 test("/queue：沒訊息時不呼叫 KV list（省免費額度）；ack 不撤旗標、旗標夠舊才撤", async () => {
@@ -1426,8 +1426,10 @@ test("後台獨立化：AI key 設定槽有 key 才呼叫、失敗退規則版",
   const kv = mockKV();
   kv.store.set("1797660000000-m900", JSON.stringify(fixflowQueueRecord()));
   const env = { ...mockEnv(kv), FIXFLOW_AI_API_KEY: "test-key" };
-  const aiFetch = async (url) => {
+  const aiFetch = async (url, opts) => {
     assert.match(url, /chat\/completions/);
+    // 預設模型要是高免費額度的新版 Flash-Lite（約 500 次/日），不是 2.5 版
+    assert.equal(JSON.parse(opts.body).model, "gemini-3.5-flash-lite");
     return new Response(JSON.stringify({
       choices: [{ message: { content: '{"summary":"泰山門市自動門卡住，資料齊全待聯絡","category":"自動門維修"}' } }],
     }), { status: 200 });

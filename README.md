@@ -117,7 +117,9 @@ OA 回應設定維持：聊天關、Webhook 開、自動回應關、歡迎訊息
 - **摘要**：規則版組句（分類/狀況/公司/地點/電話/缺項/狀態），不靠 key
   也完整。選配 AI：在 Cloudflare 後台 Variables and Secrets 填
   `FIXFLOW_AI_API_KEY`（secret）後，背景用 OpenAI 相容 API 潤飾摘要＋
-  核對分類，失敗退規則版。預設 Gemini 2.5 Flash-Lite
+  核對分類，失敗退規則版。預設 Gemini 3.5 Flash-Lite
+  （`gemini-3.5-flash-lite`，免費額度約 500 次/日、15 次/分；舊 2.5 版
+  僅約 20 次/日。Google 不保證額度，以 AI Studio 專案頁為準）
   （`FIXFLOW_AI_MODEL`、`FIXFLOW_AI_BASE_URL` 可改，換 OpenAI 相容服務不用改程式）。
 - **通知信**：選配 Resend，填齊 `RESEND_API_KEY`（secret）＋
   `FIXFLOW_NOTIFY_EMAIL`＋`FIXFLOW_EMAIL_FROM` 才寄新案/齊全/緊急通知，
