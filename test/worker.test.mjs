@@ -160,7 +160,7 @@ test("/push：需 Bearer，呼叫 LINE push API 並回傳結果", async () => {
 test("/health：免授權回 ok，不洩漏設定", async () => {
   const res = await handleRequest(new Request("https://w/health"), mockEnv(mockKV()));
   assert.equal(res.status, 200);
-  assert.deepEqual(await res.json(), { ok: true, fixflow: "demo-autodoor-address-2026-12-28" });
+  assert.deepEqual(await res.json(), { ok: true, fixflow: "module-2026-12-28" });
 });
 
 test("/queue：沒訊息時不呼叫 KV list（省免費額度）；ack 不撤旗標、旗標夠舊才撤", async () => {
@@ -1919,4 +1919,82 @@ test("老闆卡顏色區分：深藍灰＋老闆通知標示，客人成立卡�
   assert.equal(rec.fixflow.symptom, "");
   const cardText = JSON.stringify(JSON.parse(r.calls[0].opts.body).messages);
   assert.doesNotMatch(cardText, /門卡住/);
+});
+
+test("模組化：老闆綁定碼、歡迎訊息、位置併案、狀態總覽、案件頁安全標頭", async () => {
+  const kv = mockKV(); const env = mockEnv(kv);
+  const auth = { headers: { Authorization: `Bearer ${QUEUE_TOKEN}` } };
+  // 無授權不能產綁定碼/看狀態
+  assert.equal((await handleRequest(new Request("https://w/fixflow/owner-bind-code", { method: "POST" }), env)).status, 401);
+  assert.equal((await handleRequest(new Request("https://w/fixflow/status"), env)).status, 401);
+  const codeRes = await handleRequest(new Request("https://w/fixflow/owner-bind-code", { method: "POST", ...auth }), env);
+  const { code } = await codeRes.json();
+  assert.match(code, /^\d{6}$/);
+  // 錯碼不能綁
+  await postWebhook(env, [textEvent({ id: "bind0", text: "綁定老闆 000000" })]);
+  assert.equal(kv.store.get("fixflow:owner"), undefined);
+  // 對碼綁定成功且碼消耗
+  const bindEv = textEvent({ id: "bind1", text: `綁定老闆 ${code}` });
+  bindEv.source.userId = "Uboss";
+  const br = await postWebhook(env, [bindEv]);
+  assert.equal(kv.store.get("fixflow:owner"), "Uboss");
+  assert.equal(kv.store.get("fixflow:ownerBindCode"), undefined);
+  assert.match(JSON.stringify(JSON.parse(br.calls[0].opts.body).messages), /綁定完成/);
+  // 歡迎訊息
+  const fr = await postWebhook(env, [{ type: "follow", timestamp: 1, replyToken: "rt",
+    source: { type: "user", userId: "Unew" } }]);
+  assert.match(JSON.stringify(JSON.parse(fr.calls[0].opts.body).messages), /自動門服務/);
+  // 位置併案
+  kv.store.set("fixflow:open:U123", JSON.stringify({ leadId: "FF-1", category: "自動門維修",
+    info: { symptom: "門卡住", contactName: "張天愛", phone: "0917111222", preferredTime: "明天上午" },
+    messages: [] }));
+  const lr = await postWebhook(env, [{ type: "message", timestamp: 2, replyToken: "rt2",
+    source: { type: "user", userId: "U123" },
+    message: { id: "loc1", type: "location", title: "門市", address: "台中市北屯區景賢路215號" } }]);
+  const open = JSON.parse(kv.store.get("fixflow:open:U123"));
+  assert.match(open.info.address, /景賢路215號/);
+  assert.match(JSON.stringify(JSON.parse(lr.calls[0].opts.body).messages), /位置收到了/);
+  // 狀態總覽不含秘密
+  const st = await (await handleRequest(new Request("https://w/fixflow/status", auth), env)).json();
+  assert.equal(st.ownerBound, true);
+  assert.equal(st.module.version, "module-2026-12-28");
+  assert.doesNotMatch(JSON.stringify(st), new RegExp(QUEUE_TOKEN));
+  // 案件頁安全標頭
+  kv.store.set("fixflow:casesToken", "tok123");
+  const page = await handleRequest(new Request("https://w/fixflow/cases?key=tok123"), env);
+  assert.equal(page.status, 200);
+  assert.equal(page.headers.get("Referrer-Policy"), "no-referrer");
+  assert.match(page.headers.get("X-Robots-Tag"), /noindex/);
+});
+
+test("案件統整：統計/篩選/逾期/表格/CSV/頁內改狀態", async () => {
+  const kv = mockKV(); const env = mockEnv(kv);
+  kv.store.set("fixflow:casesToken", "tok123");
+  const now = Date.now();
+  const mk = (id, over) => ({ leadId: id, category: "自動門維修", urgency: "high",
+    emergency: false, status: "待處理", createdAt: now - 3600e3, completeAt: now - 3600e3,
+    summary: "門卡住", photoCount: 1, history: [],
+    info: { contactName: "張天愛", phone: "0917111222",
+      address: "台中市北屯區景賢路215號", symptom: "門卡住", preferredTime: "明天上午" }, ...over });
+  kv.store.set("fixflow:case:FF-1", JSON.stringify(mk("FF-1", {})));
+  kv.store.set("fixflow:case:FF-2", JSON.stringify(mk("FF-2",
+    { category: "緊急", emergency: true, status: "已完成", createdAt: now - 86400e3 * 40 })));
+  const page = await handleRequest(new Request("https://w/fixflow/cases?key=tok123"), env);
+  const html = await page.text();
+  assert.match(html, /今日新案/); assert.match(html, /逾期未聯絡/);
+  assert.match(html, /FF-1/); assert.match(html, /導航/); assert.match(html, /CSV/);
+  const tbl = await (await handleRequest(
+    new Request("https://w/fixflow/cases?key=tok123&view=table&status=" + encodeURIComponent("待處理")), env)).text();
+  assert.match(tbl, /<table>/); assert.doesNotMatch(tbl, /FF-2/);
+  const csvRes = await handleRequest(new Request("https://w/fixflow/cases.csv?key=tok123"), env);
+  const csvBytes = new Uint8Array(await csvRes.clone().arrayBuffer());
+  assert.deepEqual([...csvBytes.slice(0, 3)], [0xef, 0xbb, 0xbf]); // UTF-8 BOM
+  const csv = await csvRes.text();
+  assert.match(csv, /案件編號/); assert.match(csv, /張天愛/);
+  assert.equal((await handleRequest(new Request("https://w/fixflow/cases.csv?key=bad"), env)).status, 401);
+  const form = new FormData(); form.set("leadId", "FF-1"); form.set("status", "已聯絡");
+  const upd = await handleRequest(new Request("https://w/fixflow/cases/status?key=tok123",
+    { method: "POST", body: form }), env);
+  assert.equal(upd.status, 303);
+  assert.equal(JSON.parse(kv.store.get("fixflow:case:FF-1")).status, "已聯絡");
 });

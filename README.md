@@ -185,3 +185,20 @@ token/連結、圖文選單與一般管家佇列；未知 `fixflow:*` key 保留
 `POST /fixflow/owner-group {mode}`（personal/group/both/mixed）。
 群組內點「已聯絡/已完成」照常運作、回覆群組並顯示點選者（查得到顯示名時），
 狀態同步案件頁；群組一般聊天不建案，仍須 @OA。
+
+### 完整模組化（2026-12-28 全面檢視）
+
+- 模組設定集中 `FIXFLOW_MODULE`（版號/行業/提醒參數）；每家店可換值存 KV
+  （電話/官網/老闆/群組/案件表），換行業改關鍵字/分類/簡易排除/選單圖。
+  完整手冊：`~/workspace/your_files/fixflow-share/FixFlow模組手冊.md`
+  （組成圖、每家店設定、換行業、多店缺口、額度成本、驗收清單）。
+- 老闆自助綁定：`POST /fixflow/owner-bind-code`（Bearer，client
+  `fixflow-owner-bind-code`）產生 6 位數碼，10 分鐘一次有效；老闆傳
+  「綁定老闆 碼」完成綁定，沒碼不能綁防劫通知。
+- 模組狀態總覽：`GET /fixflow/status`（Bearer，client `fixflow-status`）
+  回綁定/模式/設定是否齊/案件數/最近投遞，不含秘密值，交付驗收先跑這支。
+- 加好友歡迎訊息＋選單引導；位置訊息可當地址併案。
+- 案件頁安全標頭：no-store、no-referrer、noindex、nosniff。
+- 已知取捨（第二家店前處理）：示範電話/官網是程式預設值，交付漏設會用到
+  示範值，驗收用 status 的 shopPhoneSet/websiteSet 把關；行業內容寫死程式，
+  抽 SHOP_CONFIG 前換行業需改程式；多店先維持一店一 Worker 隔離。
