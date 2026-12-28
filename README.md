@@ -61,3 +61,9 @@ Worker 秒回確認＋追問門的種類/狀況/公司或門市名稱/地點/聯
 佇列紀錄 `type:"fixflow"` 含分類/急迫度/已擷取資訊/缺項，由 hook agent
 寫入 Google Sheet「FixFlow_AI_CRM」、Email 通知店家、每案 push 一次確認。
 `POST /fixflow/close`（Bearer）關閉未結案件。群組訊息不走接單。
+
+介面（2026-12-28）：客戶秒回改 Flex 案件卡片（編號大字/缺項清單/打給店家/傳照片）
+＋情境快速按鈕（門不開/感應不到/新裝估價/保養/緊急，追問中依缺項動態給）；
+老闆通知改 Flex 卡片（一鍵撥號/導航/已聯絡 postback 更新狀態進佇列同步 Sheet）；
+有未結案件時傳圖片附案秒回確認。Flex 被拒退純文字。示範店家電話預設
+04-2291-1234（僅示範），`POST /fixflow/shop {phone}` 可覆蓋。
