@@ -213,16 +213,66 @@ export function fixflowOwnerText({ leadId, isNew, category, urgency, emergency, 
   return lines.join("\n");
 }
 
-async function sendPush(fetchImpl, env, to, text) {
-  if (!to || !env.LINE_CHANNEL_ACCESS_TOKEN) return false;
+// LINE API 呼叫一律帶逾時並回傳狀態/錯誤（2026-12-28 深夜除錯）：
+// 舊版無逾時、失敗無聲，呼叫卡住時 webhook handler 跟著卡，
+// 佇列還沒寫就中斷＝案件整筆消失，LINE 重送又被去重擋掉。
+export const LINE_API_TIMEOUT_MS = 4000;
+
+export async function lineApi(fetchImpl, env, url, payload) {
+  const timeoutMs = Number(env.LINE_API_TIMEOUT_MS) || LINE_API_TIMEOUT_MS;
+  let timer;
   try {
-    const res = await fetchImpl(LINE_PUSH_URL, {
+    const fetchPromise = Promise.resolve(fetchImpl(url, {
       method: "POST",
       headers: { "Content-Type": "application/json", Authorization: `Bearer ${env.LINE_CHANNEL_ACCESS_TOKEN}` },
-      body: JSON.stringify({ to, messages: [{ type: "text", text }] }),
+      body: JSON.stringify(payload),
+    }));
+    const timeoutPromise = new Promise((resolve) => {
+      timer = setTimeout(() => resolve({ __timeout: true }), timeoutMs);
     });
-    return Boolean(res && res.ok);
-  } catch { return false; }
+    const res = await Promise.race([fetchPromise, timeoutPromise]);
+    if (res && res.__timeout) return { ok: false, status: 0, error: `timeout>${timeoutMs}ms` };
+    let error = "";
+    if (res && !res.ok) {
+      try { error = (await res.text()).slice(0, 200); } catch { /* 讀不到錯誤內容就算了 */ }
+    }
+    return { ok: Boolean(res && res.ok), status: res ? res.status : 0, error };
+  } catch (e) {
+    return { ok: false, status: 0, error: String((e && e.message) || e).slice(0, 200) };
+  } finally {
+    clearTimeout(timer);
+  }
+}
+
+async function sendPushDetailed(fetchImpl, env, to, text) {
+  if (!to || !env.LINE_CHANNEL_ACCESS_TOKEN) return { ok: false, status: 0, error: "no recipient/token", attempts: 0 };
+  let result = await lineApi(fetchImpl, env, LINE_PUSH_URL, { to, messages: [{ type: "text", text }] });
+  let attempts = 1;
+  // 5xx/網路/逾時重試一次；4xx 是請求本身問題，重試無用
+  if (!result.ok && (result.status === 0 || result.status >= 500)) {
+    result = await lineApi(fetchImpl, env, LINE_PUSH_URL, { to, messages: [{ type: "text", text }] });
+    attempts = 2;
+  }
+  return { ...result, attempts };
+}
+
+async function sendPush(fetchImpl, env, to, text) {
+  return (await sendPushDetailed(fetchImpl, env, to, text)).ok;
+}
+
+// FixFlow 診斷紀錄：最近 20 次投遞的狀態/錯誤（不含 token/secret/個資全文），
+// GET /fixflow/diag（Bearer）查詢。秒回再失敗時直接看 LINE 回什麼。
+export const FIXFLOW_DIAG_KEY = "fixflow:diag";
+async function appendDiag(env, entry) {
+  try {
+    let list = [];
+    try { list = JSON.parse((await env.QUEUE.get(FIXFLOW_DIAG_KEY)) || "[]"); } catch { list = []; }
+    if (!Array.isArray(list)) list = [];
+    list.push(entry);
+    await env.QUEUE.put(FIXFLOW_DIAG_KEY, JSON.stringify(list.slice(-20)), {
+      expirationTtl: QUEUE_TTL_SECONDS,
+    });
+  } catch { /* 診斷寫入失敗不影響主流程 */ }
 }
 
 export function isInternalKey(name) {
@@ -346,39 +396,32 @@ export function postbackQueueRecord(event, parsed) {
 
 async function sendReplyMessages(fetchImpl, env, replyToken, messages) {
   if (!replyToken || !env.LINE_CHANNEL_ACCESS_TOKEN) return;
-  try {
-    await fetchImpl(LINE_REPLY_URL, {
-      method: "POST",
-      headers: { "Content-Type": "application/json", Authorization: `Bearer ${env.LINE_CHANNEL_ACCESS_TOKEN}` },
-      body: JSON.stringify({ replyToken, messages }),
-    });
-  } catch { /* 秒回失敗不影響佇列 */ }
+  await lineApi(fetchImpl, env, LINE_REPLY_URL, { replyToken, messages });
+}
+
+// reply token 只能用一次：只在 LINE 明確回 quickReply 格式錯誤（token 未消耗）
+// 時才退純文字重試；其他失敗（token 已用/逾時/網路）不重試同一 token，
+// 交給呼叫端 push 補送，避免無效重試掩蓋真錯誤。
+async function sendReplyDetailed(fetchImpl, env, replyToken, text, withQuickReply = false) {
+  if (!replyToken || !env.LINE_CHANNEL_ACCESS_TOKEN) {
+    return { ok: false, status: 0, error: "no replyToken/token", attempts: 0 };
+  }
+  const attempt = (quick) => {
+    const message = { type: "text", text };
+    if (quick) message.quickReply = QUICK_REPLY;
+    return lineApi(fetchImpl, env, LINE_REPLY_URL, { replyToken, messages: [message] });
+  };
+  const first = await attempt(withQuickReply);
+  if (first.ok) return { ...first, attempts: 1 };
+  if (withQuickReply && first.status === 400 && /quick/i.test(first.error || "")) {
+    const second = await attempt(false);
+    return { ...second, attempts: 2 };
+  }
+  return { ...first, attempts: 1 };
 }
 
 async function sendReply(fetchImpl, env, replyToken, text, withQuickReply = false) {
-  if (!replyToken || !env.LINE_CHANNEL_ACCESS_TOKEN) return false;
-  const attempt = async (quick) => {
-    const message = { type: "text", text };
-    if (quick) message.quickReply = QUICK_REPLY;
-    const res = await fetchImpl(LINE_REPLY_URL, {
-      method: "POST",
-      headers: {
-        "Content-Type": "application/json",
-        Authorization: `Bearer ${env.LINE_CHANNEL_ACCESS_TOKEN}`,
-      },
-      body: JSON.stringify({ replyToken, messages: [message] }),
-    });
-    return Boolean(res && res.ok);
-  };
-  try {
-    if (await attempt(withQuickReply)) return true;
-    // 帶快速回覆按鈕被拒時，退回純文字再試一次（2026-12-28 秒回遺失教訓：
-    // 舊版不看回應狀態，失敗也無聲無息）
-    if (withQuickReply) return await attempt(false);
-    return false;
-  } catch {
-    try { return await attempt(false); } catch { return false; }
-  }
+  return (await sendReplyDetailed(fetchImpl, env, replyToken, text, withQuickReply)).ok;
 }
 
 // pending 旗標值存寫入時間戳：/queue 列到空時，只有旗標夠舊才清，
@@ -414,7 +457,7 @@ export async function handleRequest(request, env, fetchImpl = fetch) {
   const path = url.pathname;
 
   if (path === "/health" && request.method === "GET") {
-    return jsonResponse({ ok: true, fixflow: "demo-autodoor-fast-2026-12-28" });
+    return jsonResponse({ ok: true, fixflow: "demo-autodoor-fix2-2026-12-28" });
   }
 
   // FixFlow 老闆通知對象：存 KV，不寫死在公開 repo；示範期設使用者本人
@@ -425,6 +468,14 @@ export async function handleRequest(request, env, fetchImpl = fetch) {
     if (!body.userId) return jsonResponse({ error: "userId is required" }, 400);
     await env.QUEUE.put(FIXFLOW_OWNER_KEY, String(body.userId));
     return jsonResponse({ ok: true });
+  }
+
+  // FixFlow 診斷：最近投遞狀態（reply/owner push/fallback 的 HTTP 狀態與錯誤）
+  if (path === "/fixflow/diag" && request.method === "GET") {
+    if (!isAuthorized(request, env)) return jsonResponse({ error: "unauthorized" }, 401);
+    let list = [];
+    try { list = JSON.parse((await env.QUEUE.get(FIXFLOW_DIAG_KEY)) || "[]"); } catch { list = []; }
+    return jsonResponse({ ok: true, diag: Array.isArray(list) ? list : [] });
   }
 
   // FixFlow 結案：agent 處理完且資料齊全後關閉未結案件，下一筆維修開新案
@@ -472,29 +523,32 @@ export async function handleRequest(request, env, fetchImpl = fetch) {
       if (src.type === "user" && src.userId && !keywordReply(event.message.text)) {
         const text = event.message.text;
         const openKey = `fixflow:open:${src.userId}`;
+        const text0 = text;
+        const info = extractFixflowInfo(text0);
+        const wantsNew = /新案件|另外一扇|另一道門|再一扇|第二扇/.test(text0);
+        const dedupId = event.webhookEventId || event.message.id;
+        const seenKey = dedupId ? `fixflow:seen:${dedupId}` : null;
+        const stamp = taipeiDateStamp(event.timestamp);
+        const seqKey = `fixflow:seq:${stamp}`;
+        // KV 讀取平行化：reply token 有時效，秒回前少做循序 KV 操作
+        const [openRaw, seenRaw, seqRaw] = await Promise.all([
+          env.QUEUE.get(openKey).catch(() => null),
+          seenKey ? env.QUEUE.get(seenKey).catch(() => null) : Promise.resolve(null),
+          env.QUEUE.get(seqKey).catch(() => null),
+        ]);
         let open = null;
-        try { open = JSON.parse((await env.QUEUE.get(openKey)) || "null"); } catch { open = null; }
-        const info = extractFixflowInfo(text);
-        const wantsNew = /新案件|另外一扇|另一道門|再一扇|第二扇/.test(text);
-        const routeFixflow = isFixflowText(text) || (open && !wantsNew && isSupplementText(text, info));
+        try { open = JSON.parse(openRaw || "null"); } catch { open = null; }
+        const routeFixflow = isFixflowText(text0) || (open && !wantsNew && isSupplementText(text0, info));
         if (routeFixflow) {
-          // 去重：同一 webhookEventId（或 message.id）重送不重複建案/回覆
-          const dedupId = event.webhookEventId || event.message.id;
-          if (dedupId) {
-            const seenKey = `fixflow:seen:${dedupId}`;
-            if ((await env.QUEUE.get(seenKey)) === "1") continue;
-            await env.QUEUE.put(seenKey, "1", { expirationTtl: QUEUE_TTL_SECONDS });
-          }
+          if (seenRaw === "1") continue; // 已完整處理過的重送才跳過
           const isNew = !open || wantsNew;
           let leadId, mergedInfo, allMessages, createdAt;
           if (isNew) {
-            const stamp = taipeiDateStamp(event.timestamp);
-            const seqKey = `fixflow:seq:${stamp}`;
-            const seq = (parseInt((await env.QUEUE.get(seqKey)) || "0", 10) || 0) + 1;
+            const seq = (parseInt(seqRaw || "0", 10) || 0) + 1;
             await env.QUEUE.put(seqKey, String(seq), { expirationTtl: 2 * QUEUE_TTL_SECONDS });
             leadId = `FF-${stamp}-${String(seq).padStart(3, "0")}`;
             mergedInfo = info;
-            allMessages = [text];
+            allMessages = [text0];
             createdAt = event.timestamp || Date.now();
           } else {
             leadId = open.leadId;
@@ -506,48 +560,27 @@ export async function handleRequest(request, env, fetchImpl = fetch) {
               symptom: info.symptom || open.info?.symptom || "",
               company: info.company || open.info?.company || "",
             };
-            allMessages = [...(open.messages || []), text];
+            allMessages = [...(open.messages || []), text0];
             createdAt = open.createdAt || event.timestamp || Date.now();
           }
           const cls = classifyFixflow(allMessages.join(" "));
           const missing = fixflowMissing(mergedInfo);
-          await env.QUEUE.put(openKey, JSON.stringify({
-            leadId, createdAt, info: mergedInfo, messages: allMessages,
-            category: cls.category, urgency: cls.urgency, emergency: cls.emergency,
-          }), { expirationTtl: QUEUE_TTL_SECONDS });
-          // 即時段：客戶秒回（reply 不扣額度）與老闆 push 並行，不等 agent。
-          // 老闆只在新案/緊急/資料齊全時推；補充未齊不推，省 200 則/月額度。
           const replyText = fixflowReply({
             leadId, isNew, missing, emergency: cls.emergency, safety: cls.safety,
           });
-          const shouldNotifyOwner = isNew || cls.emergency || missing.length === 0;
-          const [replyOk, ownerNotified] = await Promise.all([
-            sendReply(fetchImpl, env, event.replyToken, replyText, true),
-            (async () => {
-              if (!shouldNotifyOwner) return false;
-              const ownerId = await env.QUEUE.get(FIXFLOW_OWNER_KEY).catch(() => null);
-              if (!ownerId) return false;
-              return sendPush(fetchImpl, env, ownerId, fixflowOwnerText({
-                leadId, isNew, category: cls.category, urgency: cls.urgency,
-                emergency: cls.emergency, info: mergedInfo, missing, text,
-              }));
-            })(),
-          ]);
-          // 秒回失敗（2026-12-28 實測兩次無回覆、原因不可追）→ push 補送客戶確認，
-          // 只在失敗時扣 1 則額度，保證客戶一定收到案件編號。
-          let replyFallbackPush = false;
-          if (!replyOk) replyFallbackPush = await sendPush(fetchImpl, env, src.userId, replyText);
+          // 佇列先寫（2026-12-28 15:10 教訓）：LINE API 卡住/handler 中斷時
+          // 案件不能整筆消失；agent 背景同步看得到，delivery 狀態事後補記 diag。
           const record = {
             ...toQueueRecord(event),
             type: "fixflow",
-            text: `【FixFlow${isNew ? "新案件" : "補充"} ${leadId}】${text}`,
+            text: `【FixFlow${isNew ? "新案件" : "補充"} ${leadId}】${text0}`,
             fixflow: {
               leadId, isNew, category: cls.category, urgency: cls.urgency,
               emergency: cls.emergency, area: mergedInfo.area, phone: mergedInfo.phone,
               preferredTime: mergedInfo.preferredTime, doorType: mergedInfo.doorType,
               symptom: mergedInfo.symptom, company: mergedInfo.company,
               missing, allMessages, createdAt,
-              ownerNotified, replyDelivered: replyOk || replyFallbackPush,
+              ownerNotified: false, replyDelivered: false, delivery: "pending",
             },
           };
           await env.QUEUE.put(queueKey(event), JSON.stringify(record), {
@@ -555,6 +588,44 @@ export async function handleRequest(request, env, fetchImpl = fetch) {
           });
           accepted++;
           await markPending(env);
+          // 即時段：客戶秒回與老闆 push 並行，皆帶逾時；老闆只在新案/緊急/齊全推
+          const shouldNotifyOwner = isNew || cls.emergency || missing.length === 0;
+          const [replyResult, ownerResult] = await Promise.all([
+            sendReplyDetailed(fetchImpl, env, event.replyToken, replyText, true),
+            (async () => {
+              if (!shouldNotifyOwner) return { ok: false, status: 0, error: "not-notified", attempts: 0 };
+              const ownerId = await env.QUEUE.get(FIXFLOW_OWNER_KEY).catch(() => null);
+              if (!ownerId) return { ok: false, status: 0, error: "no-owner-set", attempts: 0 };
+              return sendPushDetailed(fetchImpl, env, ownerId, fixflowOwnerText({
+                leadId, isNew, category: cls.category, urgency: cls.urgency,
+                emergency: cls.emergency, info: mergedInfo, missing, text: text0,
+              }));
+            })(),
+          ]);
+          // 秒回失敗 → push 補送客戶確認，只在失敗時扣 1 則
+          let fallbackResult = { ok: false, status: 0, error: "not-needed", attempts: 0 };
+          if (!replyResult.ok) fallbackResult = await sendPushDetailed(fetchImpl, env, src.userId, replyText);
+          // 案件狀態、去重、診斷最後平行寫；去重在完整處理後才標，
+          // 中途失敗時 LINE 重送能再處理，不會被去重擋死
+          record.fixflow.ownerNotified = ownerResult.ok;
+          record.fixflow.replyDelivered = replyResult.ok || fallbackResult.ok;
+          record.fixflow.delivery = record.fixflow.replyDelivered ? "delivered" : "failed";
+          await Promise.all([
+            env.QUEUE.put(queueKey(event), JSON.stringify(record), {
+              expirationTtl: QUEUE_TTL_SECONDS,
+            }).catch(() => {}),
+            env.QUEUE.put(openKey, JSON.stringify({
+              leadId, createdAt, info: mergedInfo, messages: allMessages,
+              category: cls.category, urgency: cls.urgency, emergency: cls.emergency,
+            }), { expirationTtl: QUEUE_TTL_SECONDS }).catch(() => {}),
+            seenKey ? env.QUEUE.put(seenKey, "1", { expirationTtl: QUEUE_TTL_SECONDS }).catch(() => {}) : Promise.resolve(),
+            appendDiag(env, {
+              ts: new Date().toISOString(), leadId, isNew,
+              reply: { ok: replyResult.ok, status: replyResult.status, error: replyResult.error, attempts: replyResult.attempts },
+              ownerPush: { ok: ownerResult.ok, status: ownerResult.status, error: ownerResult.error, attempts: ownerResult.attempts },
+              fallbackPush: { ok: fallbackResult.ok, status: fallbackResult.status, error: fallbackResult.error, attempts: fallbackResult.attempts },
+            }),
+          ]);
           continue;
         }
       }

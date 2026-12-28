@@ -159,7 +159,7 @@ test("/push：需 Bearer，呼叫 LINE push API 並回傳結果", async () => {
 test("/health：免授權回 ok，不洩漏設定", async () => {
   const res = await handleRequest(new Request("https://w/health"), mockEnv(mockKV()));
   assert.equal(res.status, 200);
-  assert.deepEqual(await res.json(), { ok: true, fixflow: "demo-autodoor-fast-2026-12-28" });
+  assert.deepEqual(await res.json(), { ok: true, fixflow: "demo-autodoor-fix2-2026-12-28" });
 });
 
 test("/queue：沒訊息時不呼叫 KV list（省免費額度）；ack 不撤旗標、旗標夠舊才撤", async () => {
@@ -455,7 +455,9 @@ test("秒回失敗重試：帶快速回覆被拒時退回純文字再送", async
   const calls = [];
   const fetchImpl = async (url, opts) => {
     calls.push(JSON.parse(opts.body));
-    return new Response("{}", { status: calls.length === 1 ? 400 : 200 });
+    return calls.length === 1
+      ? new Response(JSON.stringify({ message: "Invalid quickReply property" }), { status: 400 })
+      : new Response("{}", { status: 200 });
   };
   const req = new Request("https://worker.example/webhook", {
     method: "POST",
@@ -545,4 +547,90 @@ test("FixFlow 秒回失敗：push 補送客戶確認，不無聲消失", async (
   assert.equal(JSON.parse(pushes[0].opts.body).to, "U123");
   assert.match(JSON.parse(pushes[0].opts.body).messages[0].text, /FF-\d{8}-001/);
   assert.equal(queueRecords(kv)[0].fixflow.replyDelivered, true);
+});
+
+test("FixFlow reply token 單次使用：第二次用同一 token 回 400 時不重試、push 補送", async () => {
+  const kv = mockKV();
+  const env = mockEnv(kv);
+  const usedTokens = new Set();
+  const calls = [];
+  const fetchImpl = async (url, opts) => {
+    const body = JSON.parse(opts.body);
+    calls.push({ url, body });
+    if (url.includes("/reply")) {
+      if (usedTokens.has(body.replyToken)) {
+        return new Response(JSON.stringify({ message: "Invalid reply token" }), { status: 400 });
+      }
+      usedTokens.add(body.replyToken);
+      // 模擬 token 已被消耗但這次回覆被拒（例如格式問題在消耗後才發現）
+      return new Response(JSON.stringify({ message: "Invalid reply token" }), { status: 400 });
+    }
+    return new Response("{}", { status: 200 });
+  };
+  const ev = textEvent({ text: "新案件，自動門門卡住", id: "fft1" });
+  const body = JSON.stringify({ destination: "Uxxx", events: [ev] });
+  const req = new Request("https://worker.example/webhook", {
+    method: "POST",
+    headers: { "Content-Type": "application/json", "X-Line-Signature": sign(body) },
+    body,
+  });
+  const res = await handleRequest(req, env, fetchImpl);
+  assert.equal(res.status, 200);
+  const replies = calls.filter((c) => c.url.includes("/reply"));
+  assert.equal(replies.length, 1); // token 只用一次，不做無效重試
+  const pushes = calls.filter((c) => c.url.includes("/push"));
+  assert.equal(pushes.length, 1); // push 補送客戶
+  assert.match(pushes[0].body.messages[0].text, /FF-\d{8}-001/);
+  assert.equal(queueRecords(kv).length, 1); // 案件有進佇列
+  const diag = JSON.parse(kv.store.get("fixflow:diag"));
+  assert.equal(diag[0].reply.status, 400);
+  assert.match(diag[0].reply.error, /Invalid reply token/);
+  assert.equal(diag[0].fallbackPush.ok, true);
+});
+
+test("FixFlow LINE API 卡住：逾時後 push 補送、案件仍進佇列不消失", async () => {
+  const kv = mockKV();
+  kv.store.set("fixflow:owner", "U-owner");
+  const env = mockEnv(kv);
+  env.LINE_API_TIMEOUT_MS = 50;
+  const calls = [];
+  const fetchImpl = (url, opts) => {
+    calls.push({ url, body: JSON.parse(opts.body) });
+    if (url.includes("/reply")) return new Promise(() => {}); // 永遠不回
+    return Promise.resolve(new Response("{}", { status: 200 }));
+  };
+  const ev = textEvent({ text: "新案件，自動門門卡住", id: "fft2" });
+  const body = JSON.stringify({ destination: "Uxxx", events: [ev] });
+  const req = new Request("https://worker.example/webhook", {
+    method: "POST",
+    headers: { "Content-Type": "application/json", "X-Line-Signature": sign(body) },
+    body,
+  });
+  const started = Date.now();
+  const res = await handleRequest(req, env, fetchImpl);
+  assert.equal(res.status, 200);
+  assert.ok(Date.now() - started < 3000, "handler 不應被卡住的 LINE API 拖死");
+  assert.equal(queueRecords(kv).length, 1);
+  const pushes = calls.filter((c) => c.url.includes("/push"));
+  assert.equal(pushes.length, 2); // 老闆通知＋客戶補送
+  const diag = JSON.parse(kv.store.get("fixflow:diag"));
+  assert.match(diag[0].reply.error, /timeout/);
+  assert.equal(diag[0].ownerPush.ok, true);
+  assert.equal(diag[0].fallbackPush.ok, true);
+});
+
+test("/fixflow/diag：需授權，回最近投遞狀態且不含 token", async () => {
+  const kv = mockKV();
+  const env = mockEnv(kv);
+  await postWebhook(env, [textEvent({ text: "自動門門卡住", id: "ffd1" })]);
+  const noAuth = await handleRequest(new Request("https://worker.example/fixflow/diag"), env);
+  assert.equal(noAuth.status, 401);
+  const res = await handleRequest(new Request("https://worker.example/fixflow/diag", {
+    headers: { Authorization: `Bearer ${QUEUE_TOKEN}` },
+  }), env);
+  assert.equal(res.status, 200);
+  const data = await res.json();
+  assert.equal(data.diag.length, 1);
+  assert.equal(data.diag[0].reply.ok, true);
+  assert.ok(!JSON.stringify(data).includes("reply-token"));
 });
