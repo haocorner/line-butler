@@ -159,7 +159,7 @@ test("/push：需 Bearer，呼叫 LINE push API 並回傳結果", async () => {
 test("/health：免授權回 ok，不洩漏設定", async () => {
   const res = await handleRequest(new Request("https://w/health"), mockEnv(mockKV()));
   assert.equal(res.status, 200);
-  assert.deepEqual(await res.json(), { ok: true, fixflow: "demo-autodoor-route-2026-12-28" });
+  assert.deepEqual(await res.json(), { ok: true, fixflow: "demo-autodoor-sheet-2026-12-28" });
 });
 
 test("/queue：沒訊息時不呼叫 KV list（省免費額度）；ack 不撤旗標、旗標夠舊才撤", async () => {
@@ -786,7 +786,9 @@ test("照片：已聯絡後直接傳附到案件秒回＋老闆推一次；第�
   const ownerPushes = r1.calls.filter((c) => c.url.includes("/push")
     && JSON.parse(c.opts.body).to === "U-owner");
   assert.equal(ownerPushes.length, 1);
-  assert.match(JSON.parse(ownerPushes[0].opts.body).messages[0].text, /補照片/);
+  const ownerMsg = JSON.parse(ownerPushes[0].opts.body).messages[0];
+  assert.equal(ownerMsg.type, "flex");
+  assert.match(ownerMsg.altText, /補照片/);
   const photoRec = queueRecords(kv).find((x) => x.type === "fixflow_photo");
   assert.equal(photoRec.fixflow.photoCount, 1);
   assert.equal(photoRec.fixflow.status, "已聯絡");
@@ -1005,4 +1007,82 @@ test("路由原則：open 遺失時強補充從佇列最近案件找回併案；
   const lastRec = recs[recs.length - 1];
   assert.equal(lastRec.fixflow.isNew, true);
   assert.notEqual(lastRec.fixflow.leadId, leadId);
+});
+
+test("介面：老闆卡案件表按鈕兩排版面；沒設定不顯示；客戶卡無案件表連結", async () => {
+  const sheetUrl = "https://docs.google.com/spreadsheets/d/TESTSHEET/edit";
+  const card = fixflowOwnerCard({
+    leadId: "FF-20261228-007", isNew: true, category: "自動門維修", urgency: "high",
+    emergency: false,
+    info: { company: "泰山門市", area: "台中市北屯區", phone: "0912345678", preferredTime: "", doorType: "自動門", symptom: "門卡住" },
+    missing: ["方便聯絡的時間"], text: "新案件，自動門門卡住", sheetUrl,
+  });
+  const btns = flexButtons(card.contents);
+  assert.deepEqual(btns.map((b) => b.action.label),
+    ["📞 一鍵撥號", "🧭 導航", "📋 案件表", "✅ 已聯絡"]);
+  assert.equal(btns[2].action.uri, sheetUrl);
+  // 導航＋案件表同一排（horizontal box），撥號與已聯絡各全寬一排
+  const footer = card.contents.footer.contents;
+  assert.equal(footer.length, 3);
+  assert.equal(footer[1].layout, "horizontal");
+  assert.equal(footer[1].contents.length, 2);
+  // 沒電話：無撥號鈕，導航＋案件表仍並排、已聯絡在下
+  const noPhone = fixflowOwnerCard({
+    leadId: "FF-1", isNew: true, category: "自動門維修", urgency: "high", emergency: false,
+    info: { company: "泰山門市", area: "台中市北屯區", phone: "", preferredTime: "", doorType: "自動門", symptom: "門卡住" },
+    missing: ["聯絡電話"], text: "門卡住", sheetUrl,
+  });
+  assert.deepEqual(flexButtons(noPhone.contents).map((b) => b.action.label),
+    ["🧭 導航", "📋 案件表", "✅ 已聯絡"]);
+  assert.equal(noPhone.contents.footer.contents.length, 2);
+  // KV 沒設定/格式不對：不顯示案件表按鈕，不猜預設連結
+  for (const bad of ["", "not-a-url", "http://example.com/sheet"]) {
+    const c = fixflowOwnerCard({
+      leadId: "FF-1", isNew: true, category: "自動門維修", urgency: "high", emergency: false,
+      info: { company: "", area: "", phone: "", preferredTime: "", doorType: "", symptom: "" },
+      missing: [], text: "門卡住", sheetUrl: bad,
+    });
+    assert.ok(flexButtons(c.contents).every((b) => !b.action.label.includes("案件表")));
+  }
+  // 客戶卡絕不含案件表連結（隱私）
+  const customer = fixflowCustomerCard({
+    leadId: "FF-20261228-007", isNew: true, category: "自動門維修", urgency: "high",
+    emergency: false, safety: "",
+    info: { company: "", area: "", phone: "", preferredTime: "", doorType: "自動門", symptom: "門卡住" },
+    missing: ["聯絡電話"], shopPhone: "04-2291-1234",
+  });
+  assert.ok(!JSON.stringify(customer).includes("spreadsheets"));
+  assert.ok(flexButtons(customer.contents).every((b) => !b.action.label.includes("案件表")));
+});
+
+test("案件表設定端點：授權＋https 驗證＋存 KV；老闆推播帶案件表按鈕", async () => {
+  const kv = mockKV();
+  kv.store.set("fixflow:owner", "U-owner");
+  const env = mockEnv(kv);
+  const noAuth = await handleRequest(new Request("https://worker.example/fixflow/sheet", {
+    method: "POST", body: JSON.stringify({ url: "https://docs.google.com/spreadsheets/d/X/edit" }),
+  }), env);
+  assert.equal(noAuth.status, 401);
+  const bad = await handleRequest(new Request("https://worker.example/fixflow/sheet", {
+    method: "POST", headers: { Authorization: `Bearer ${QUEUE_TOKEN}` },
+    body: JSON.stringify({ url: "http://example.com" }),
+  }), env);
+  assert.equal(bad.status, 400);
+  const sheetUrl = "https://docs.google.com/spreadsheets/d/TESTSHEET/edit";
+  const ok = await handleRequest(new Request("https://worker.example/fixflow/sheet", {
+    method: "POST", headers: { Authorization: `Bearer ${QUEUE_TOKEN}` },
+    body: JSON.stringify({ url: sheetUrl }),
+  }), env);
+  assert.equal(ok.status, 200);
+  assert.equal(kv.store.get("fixflow:sheetUrl"), sheetUrl);
+  const r = await postWebhook(env, [textEvent({ text: "新案件，自動門門卡住", id: "sheet1" })]);
+  const ownerPush = r.calls.find((c) => c.url.includes("/push")
+    && JSON.parse(c.opts.body).to === "U-owner");
+  const ownerMsg = JSON.parse(ownerPush.opts.body).messages[0];
+  assert.equal(ownerMsg.type, "flex");
+  assert.ok(flexButtons(ownerMsg.contents).some(
+    (b) => b.action.label === "📋 案件表" && b.action.uri === sheetUrl));
+  // 客戶秒回卡不含案件表
+  const replyMsg = JSON.parse(r.calls.find((c) => c.url.includes("/reply")).opts.body).messages[0];
+  assert.ok(!JSON.stringify(replyMsg).includes("spreadsheets"));
 });

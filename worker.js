@@ -260,6 +260,18 @@ export async function findRecentFixflowCase(env, userId) {
 // 可用 POST /fixflow/shop {phone} 存 KV 覆蓋，不用改程式。
 export const FIXFLOW_SHOP_PHONE_KEY = "fixflow:shopPhone";
 export const FIXFLOW_DEFAULT_SHOP_PHONE = "04-2291-1234";
+// 案件表連結（老闆通知卡「📋 案件表」按鈕）：存 KV 不寫死公開 repo，
+// 正式交付換店家自己的表；POST /fixflow/sheet {url} 設定，
+// KV 沒設定或格式不對就不顯示按鈕（不猜預設連結，避免連到別人的表）。
+// 客戶案件卡絕不放此連結（表內有所有客戶個資）。
+export const FIXFLOW_SHEET_URL_KEY = "fixflow:sheetUrl";
+
+export function validSheetUrl(url) {
+  try {
+    const u = new URL(String(url || ""));
+    return u.protocol === "https:" ? u.toString() : "";
+  } catch { return ""; }
+}
 
 export function telUri(phone) {
   const digits = String(phone || "").replace(/[^\d+]/g, "");
@@ -360,10 +372,12 @@ export function fixflowCustomerCard({ leadId, isNew, category, urgency, emergenc
   };
 }
 
-// 老闆通知卡：電話大字、一鍵撥號/導航/已聯絡（postback 更新狀態）
-export function fixflowOwnerCard({ leadId, isNew, category, urgency, emergency, info, missing, text, photoCount = 0 }) {
+// 老闆通知卡：電話大字、一鍵撥號/導航/案件表/已聯絡（postback 更新狀態）
+// 按鈕兩排避免手機寬度擠壓：第一排一鍵撥號（全寬大按鍵），
+// 第二排導航＋案件表並排，第三排已聯絡；沒電話/沒導航/沒案件表時自動收合。
+export function fixflowOwnerCard({ leadId, isNew, category, urgency, emergency, info, missing, text, photoCount = 0, sheetUrl = "", titleOverride = "", altTextOverride = "" }) {
   const headerColor = emergency ? "#D32F2F" : isNew ? "#E65100" : "#06C755";
-  const title = emergency ? "🚨 緊急案件" : isNew ? "🔔 新案件" : "✅ 資料齊全";
+  const title = titleOverride || (emergency ? "🚨 緊急案件" : isNew ? "🔔 新案件" : "✅ 資料齊全");
   const body = [
     { type: "text", text: `${category}　${urgencyLabel(urgency, emergency)}`, size: "md", weight: "bold", color: headerColor, wrap: true },
   ];
@@ -386,16 +400,28 @@ export function fixflowOwnerCard({ leadId, isNew, category, urgency, emergency, 
       action: { type: "uri", label: "📞 一鍵撥號", uri: customerTel } });
   }
   const navQuery = [info.company, info.area].filter(Boolean).join(" ");
+  const sheet = validSheetUrl(sheetUrl);
+  const secondRow = [];
   if (navQuery) {
-    footerButtons.push({ type: "button", style: "secondary", height: "md",
+    secondRow.push({ type: "button", style: "secondary", height: "md", flex: 1,
       action: { type: "uri", label: "🧭 導航",
         uri: `https://www.google.com/maps/search/?api=1&query=${encodeURIComponent(navQuery)}` } });
+  }
+  if (sheet) {
+    secondRow.push({ type: "button", style: "secondary", height: "md", flex: 1,
+      action: { type: "uri", label: "📋 案件表", uri: sheet } });
+  }
+  if (secondRow.length === 1) {
+    const { flex, ...only } = secondRow[0];
+    footerButtons.push(only);
+  } else if (secondRow.length > 1) {
+    footerButtons.push({ type: "box", layout: "horizontal", spacing: "sm", contents: secondRow });
   }
   footerButtons.push({ type: "button", style: "secondary", height: "md",
     action: { type: "postback", label: "✅ 已聯絡", data: `action=fixflow_contacted&id=${encodeURIComponent(leadId)}`, displayText: "✅ 已聯絡" } });
   return {
     type: "flex",
-    altText: fixflowOwnerText({ leadId, isNew, category, urgency, emergency, info, missing, text }),
+    altText: altTextOverride || fixflowOwnerText({ leadId, isNew, category, urgency, emergency, info, missing, text }),
     contents: {
       type: "bubble", size: "mega",
       header: { type: "box", layout: "vertical", backgroundColor: headerColor, paddingAll: "16px", contents: [
@@ -535,11 +561,15 @@ export async function deliverFixflow(fetchImpl, env, { recordKey, record, replyT
     })();
     const ownerPromise = (async () => {
       if (!shouldNotifyOwner) return ownerResult;
-      const ownerId = await env.QUEUE.get(FIXFLOW_OWNER_KEY).catch(() => null);
+      const [ownerId, sheetUrl] = await Promise.all([
+        env.QUEUE.get(FIXFLOW_OWNER_KEY).catch(() => null),
+        env.QUEUE.get(FIXFLOW_SHEET_URL_KEY).catch(() => null),
+      ]);
       if (!ownerId) return { ok: false, status: 0, error: "no-owner-set", attempts: 0 };
       const ownerCard = fixflowOwnerCard({
         leadId: ff.leadId, isNew: ff.isNew, category: ff.category, urgency: ff.urgency,
         emergency: ff.emergency, info, missing, text, photoCount: ff.photoCount || 0,
+        sheetUrl: sheetUrl || "",
       });
       return sendPushMessagesDetailed(fetchImpl, env, ownerId, [ownerCard], ownerText);
     })();
@@ -767,7 +797,7 @@ export async function handleRequest(request, env, fetchImpl = fetch, ctx = null)
   const path = url.pathname;
 
   if (path === "/health" && request.method === "GET") {
-    return jsonResponse({ ok: true, fixflow: "demo-autodoor-route-2026-12-28" });
+    return jsonResponse({ ok: true, fixflow: "demo-autodoor-sheet-2026-12-28" });
   }
 
   // FixFlow 老闆通知對象：存 KV，不寫死在公開 repo；示範期設使用者本人
@@ -787,6 +817,18 @@ export async function handleRequest(request, env, fetchImpl = fetch, ctx = null)
     try { body = await request.json(); } catch { return jsonResponse({ error: "invalid json" }, 400); }
     if (!body.phone) return jsonResponse({ error: "phone is required" }, 400);
     await env.QUEUE.put(FIXFLOW_SHOP_PHONE_KEY, String(body.phone).slice(0, 32));
+    return jsonResponse({ ok: true });
+  }
+
+  // FixFlow 案件表連結（老闆通知卡「📋 案件表」按鈕）：存 KV 不寫死 repo，
+  // 正式交付換店家自己的表；只接受 https，沒設定就不顯示按鈕
+  if (path === "/fixflow/sheet" && request.method === "POST") {
+    if (!isAuthorized(request, env)) return jsonResponse({ error: "unauthorized" }, 401);
+    let body;
+    try { body = await request.json(); } catch { return jsonResponse({ error: "invalid json" }, 400); }
+    const sheetUrl = validSheetUrl(body.url);
+    if (!sheetUrl) return jsonResponse({ error: "valid https url is required" }, 400);
+    await env.QUEUE.put(FIXFLOW_SHEET_URL_KEY, sheetUrl);
     return jsonResponse({ ok: true });
   }
 
@@ -978,12 +1020,13 @@ export async function handleRequest(request, env, fetchImpl = fetch, ctx = null)
         const pendingPhotosKey = `fixflow:pending-photos:${imgUserId}`;
         const dedupId = event.webhookEventId || event.message.id;
         const seenKey = dedupId ? `fixflow:seen:${dedupId}` : null;
-        const [openRaw, lastRaw, pendingRaw, seenRaw, ownerId] = await Promise.all([
+        const [openRaw, lastRaw, pendingRaw, seenRaw, ownerId, sheetUrl] = await Promise.all([
           env.QUEUE.get(openKey).catch(() => null),
           env.QUEUE.get(lastKey).catch(() => null),
           env.QUEUE.get(pendingPhotosKey).catch(() => null),
           seenKey ? env.QUEUE.get(seenKey).catch(() => null) : Promise.resolve(null),
           env.QUEUE.get(FIXFLOW_OWNER_KEY).catch(() => null),
+          env.QUEUE.get(FIXFLOW_SHEET_URL_KEY).catch(() => null),
         ]);
         const parse = (raw) => { try { return JSON.parse(raw || "null"); } catch { return null; } };
         const open = parse(openRaw);
@@ -1059,11 +1102,18 @@ export async function handleRequest(request, env, fetchImpl = fetch, ctx = null)
         const shouldNotifyOwner = settled && !target.photoOwnerNotified && Boolean(ownerId);
         const replyText = `📷 照片收到了，已附到案件 ${target.leadId}（第 ${photos.length} 張），師傅會先看照片判斷。`
           + (missing.length ? `還缺：${missing.join("、")}，直接回我就行。` : "資料齊了，店家確認後會跟你聯絡。");
+        const ownerPhotoText = `📷【FixFlow 補照片】案件 ${target.leadId} 客戶補傳照片（共 ${photos.length} 張，狀態：${target.status || "最近案件"}），照片在 LINE 對話裡，案件表會同步張數。`;
+        const ownerPhotoCard = fixflowOwnerCard({
+          leadId: target.leadId, isNew: false, category: target.category || "自動門維修",
+          urgency: target.urgency || "medium", emergency: Boolean(target.emergency),
+          info: target.info || {}, missing, text: ownerPhotoText,
+          photoCount: photos.length, sheetUrl: sheetUrl || "",
+          titleOverride: "📷 客戶補照片", altTextOverride: ownerPhotoText,
+        });
         const [replyResult, ownerResult] = await Promise.all([
           sendReplyDetailed(fetchImpl, env, event.replyToken, replyText, fixflowQuickReply(missing)),
           shouldNotifyOwner
-            ? sendPushDetailed(fetchImpl, env, ownerId,
-              `📷【FixFlow 補照片】案件 ${target.leadId} 客戶補傳照片（共 ${photos.length} 張，狀態：${target.status || "最近案件"}），照片在 LINE 對話裡，案件表會同步張數。`)
+            ? sendPushMessagesDetailed(fetchImpl, env, ownerId, [ownerPhotoCard], ownerPhotoText)
             : Promise.resolve({ ok: false, status: 0, error: "not-notified", attempts: 0 }),
         ]);
         let fallbackResult = { ok: false, status: 0, error: "not-needed", attempts: 0 };
