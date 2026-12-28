@@ -82,3 +82,17 @@ Worker cron 每 5 分鐘（wrangler.toml `[triggers]`）純腳本掃索引、不
 client 指令 `remind-check [offsetMinutes] [force-daily|dry-run]`；
 `POST /fixflow/case {case}`（Bearer）補登舊案件索引。
 OA 回應設定維持：聊天關、Webhook 開、自動回應關、歡迎訊息關（手動聊天模式會擋機器人回覆）。
+
+介面偵錯（2026-12-28 使用者要求）：`node test/ui-sweep.mjs` 可重跑偵測——
+逐張卡片（客戶/資料齊全/老闆/補照片/逾時提醒/提醒/清單）＋情境按鈕跑長公司名、
+長地點、沒電話、緊急等邊界，檢查 altText ≤400、標籤 ≤20 字、URI/postback 合法、
+客戶卡無案件表連結。本輪修：長文字截斷加省略號不無聲吃字、altText 上限 400、
+分類/說明字級放大、只缺聯絡資訊時情境按鈕改傳照片＋時間（不給新案入口誤導重開案）。
+
+圖文選單（2026-12-28 使用者核准）：六格維修/估價/保養/詢價/緊急/聯絡
+（2500x1686，明亮分色、緊急紅格），前五格送訊息開案件（分類經測試驗證），
+聯絡撥號示範店家。圖片由 `../rich-menu/make-rich-menu.py` 產生，
+`../rich-menu/setup-fixflow-rich-menu.py` 把圖片傳給 Worker
+`POST /fixflow/richmenu`（Bearer），Worker 用既有 LINE token 建選單→上傳→設預設；
+`GET /fixflow/richmenu` 查目前預設。選單常駐下方與快速回覆共存；
+示範期與管家共用同一 OA，管家使用時選單也在，正式交付店家 OA 即為店家選單。

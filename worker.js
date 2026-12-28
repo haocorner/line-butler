@@ -310,7 +310,7 @@ export function fixflowDailySummaryText(unhandled, sheetUrl = "") {
   const lines = [`📋【FixFlow 每日彙總】今天有 ${unhandled.length} 件未處理：`];
   for (const c of unhandled.slice(0, 10)) {
     const info = c.info || {};
-    const bits = [c.leadId, info.company, [info.doorType, info.symptom].filter(Boolean).join(" "),
+    const bits = [c.leadId, truncateText(info.company, 20), [info.doorType, info.symptom].filter(Boolean).join(" "),
       info.phone, c.emergency ? "🚨緊急" : "", (c.missing || []).length ? "（資料未齊）" : ""]
       .filter(Boolean);
     lines.push(`・${bits.join("｜")}`);
@@ -344,8 +344,10 @@ function quickItems(pairs) {
   }));
 }
 
-// 情境按鈕：新案入口；追問中依缺項動態給（門種/狀況/時間），點了直接補
-export function fixflowQuickReply(missing = []) {
+// 情境按鈕：新案入口；追問中依缺項動態給（門種/狀況/時間），點了直接補。
+// 只缺聯絡資訊（公司/地點/電話）時不給新案入口按鈕（會誤導客戶重開案），
+// 改給傳照片（postback 引導）＋時間選項＋緊急。
+export function fixflowQuickReply(missing = [], leadId = "") {
   const missingText = missing.join("、");
   let pairs;
   if (missingText.includes("門的種類")) {
@@ -354,6 +356,13 @@ export function fixflowQuickReply(missing = []) {
     pairs = [["🚪 門不開", "門不開"], ["👀 感應不到", "感應不到"], ["🧱 門卡住", "門卡住"], ["🔊 門異音", "門異音"]];
   } else if (missingText.includes("方便聯絡的時間")) {
     pairs = [["🌅 明天上午方便", "明天上午方便"], ["🌇 明天下午方便", "明天下午方便"], ["☀️ 今天下午方便", "今天下午方便"], ["🌙 明天晚上方便", "明天晚上方便"]];
+  } else if (missing.length > 0) {
+    return { items: [
+      { type: "action", action: { type: "postback", label: "📷 傳照片",
+        data: `action=fixflow_photo&id=${encodeURIComponent(leadId)}`, displayText: "📷 傳照片" } },
+      ...quickItems([["🌇 明天下午方便", "明天下午方便"], ["🌅 明天上午方便", "明天上午方便"],
+        ["🚨 緊急狀況", "自動門緊急狀況"]]),
+    ] };
   } else {
     pairs = [
       ["🚪 門不開", "自動門門不開"],
@@ -366,6 +375,11 @@ export function fixflowQuickReply(missing = []) {
   return { items: quickItems(pairs) };
 }
 
+export function truncateText(text, max) {
+  const t = String(text || "");
+  return [...t].length > max ? [...t].slice(0, max - 1).join("") + "…" : t;
+}
+
 function flexRow(label, value) {
   const has = Boolean(value);
   return {
@@ -373,7 +387,7 @@ function flexRow(label, value) {
     contents: [
       { type: "text", text: has ? "✅" : "⬜", size: "md", flex: 0 },
       { type: "text", text: label, size: "md", color: "#666666", flex: 3 },
-      { type: "text", text: has ? String(value).slice(0, 40) : "待補", size: "md",
+      { type: "text", text: has ? truncateText(value, 40) : "待補", size: "md",
         weight: has ? "bold" : "regular", color: has ? "#111111" : "#999999", wrap: true, flex: 5 },
     ],
   };
@@ -387,10 +401,10 @@ function urgencyLabel(urgency, emergency) {
 export function fixflowCustomerCard({ leadId, isNew, category, urgency, emergency, safety, info, missing, shopPhone }) {
   const headerColor = emergency ? "#D32F2F" : urgency === "high" ? "#E65100" : "#06C755";
   const body = [
-    { type: "text", text: `${category}　${urgencyLabel(urgency, emergency)}`, size: "md", weight: "bold", color: headerColor, wrap: true },
+    { type: "text", text: `${category}　${urgencyLabel(urgency, emergency)}`, size: "lg", weight: "bold", color: headerColor, wrap: true },
   ];
   if (emergency && safety) {
-    body.push({ type: "text", text: `⚠️ ${safety}`, size: "md", color: "#D32F2F", wrap: true, margin: "md" });
+    body.push({ type: "text", text: `⚠️ ${safety}`, size: "lg", weight: "bold", color: "#D32F2F", wrap: true, margin: "md" });
   }
   body.push(
     flexRow("公司/門市", info.company),
@@ -400,7 +414,7 @@ export function fixflowCustomerCard({ leadId, isNew, category, urgency, emergenc
     flexRow("門種/狀況", [info.doorType, info.symptom].filter(Boolean).join(" ")),
   );
   body.push({
-    type: "text", wrap: true, size: "sm", color: "#666666", margin: "lg",
+    type: "text", wrap: true, size: "md", color: "#666666", margin: "lg",
     text: missing.length
       ? "缺的直接回訊息補給我就行，價格和到場時間等店家確認，我先不亂報。"
       : "資料齊了，店家確認後會跟你聯絡。價格和到場時間等店家確認，我先不亂報。",
@@ -415,7 +429,7 @@ export function fixflowCustomerCard({ leadId, isNew, category, urgency, emergenc
     action: { type: "postback", label: "📷 傳照片", data: `action=fixflow_photo&id=${encodeURIComponent(leadId)}`, displayText: "📷 傳照片" } });
   return {
     type: "flex",
-    altText: fixflowReply({ leadId, isNew, missing, emergency, safety }),
+    altText: truncateText(fixflowReply({ leadId, isNew, missing, emergency, safety }), 400),
     contents: {
       type: "bubble", size: "mega",
       header: { type: "box", layout: "vertical", backgroundColor: headerColor, paddingAll: "16px", contents: [
@@ -435,7 +449,7 @@ export function fixflowOwnerCard({ leadId, isNew, category, urgency, emergency, 
   const headerColor = emergency ? "#D32F2F" : isNew ? "#E65100" : "#06C755";
   const title = titleOverride || (emergency ? "🚨 緊急案件" : isNew ? "🔔 新案件" : "✅ 資料齊全");
   const body = [
-    { type: "text", text: `${category}　${urgencyLabel(urgency, emergency)}`, size: "md", weight: "bold", color: headerColor, wrap: true },
+    { type: "text", text: `${category}　${urgencyLabel(urgency, emergency)}`, size: "lg", weight: "bold", color: headerColor, wrap: true },
   ];
   if (info.company) body.push(flexRow("公司/門市", info.company));
   if (info.doorType || info.symptom) body.push(flexRow("狀況", [info.doorType, info.symptom].filter(Boolean).join(" ")));
@@ -444,9 +458,9 @@ export function fixflowOwnerCard({ leadId, isNew, category, urgency, emergency, 
   if (info.phone) {
     body.push({ type: "text", text: `📞 ${info.phone}`, size: "xl", weight: "bold", color: "#111111", margin: "lg" });
   }
-  body.push({ type: "text", text: `💬 ${String(text || "").slice(0, 80)}`, size: "sm", color: "#666666", wrap: true, margin: "md" });
+  body.push({ type: "text", text: `💬 ${truncateText(text, 80)}`, size: "sm", color: "#666666", wrap: true, margin: "md" });
   if (photoCount > 0) body.push({ type: "text", text: `📷 客戶已傳 ${photoCount} 張照片`, size: "md", color: "#1565C0", margin: "sm" });
-  body.push({ type: "text", wrap: true, size: "sm", margin: "md",
+  body.push({ type: "text", wrap: true, size: "md", margin: "md",
     color: missing.length ? "#E65100" : "#06C755",
     text: missing.length ? `還缺：${missing.join("、")}` : "資料齊全，請確認後聯絡客戶。" });
   const footerButtons = [];
@@ -481,7 +495,7 @@ export function fixflowOwnerCard({ leadId, isNew, category, urgency, emergency, 
   ] });
   return {
     type: "flex",
-    altText: altTextOverride || fixflowOwnerText({ leadId, isNew, category, urgency, emergency, info, missing, text }),
+    altText: truncateText(altTextOverride || fixflowOwnerText({ leadId, isNew, category, urgency, emergency, info, missing, text }), 400),
     contents: {
       type: "bubble", size: "mega",
       header: { type: "box", layout: "vertical", backgroundColor: headerColor, paddingAll: "16px", contents: [
@@ -603,7 +617,7 @@ export async function deliverFixflow(fetchImpl, env, { recordKey, record, replyT
       leadId: ff.leadId, isNew: ff.isNew, category: ff.category, urgency: ff.urgency,
       emergency: ff.emergency, safety, info, missing, shopPhone,
     });
-    customerCard.quickReply = fixflowQuickReply(missing);
+    customerCard.quickReply = fixflowQuickReply(missing, ff.leadId);
     const ownerText = fixflowOwnerText({
       leadId: ff.leadId, isNew: ff.isNew, category: ff.category, urgency: ff.urgency,
       emergency: ff.emergency, info, missing, text,
@@ -613,7 +627,7 @@ export async function deliverFixflow(fetchImpl, env, { recordKey, record, replyT
       if (!redeliver && replyToken) {
         const r = await sendReplyMessageDetailed(fetchImpl, env, replyToken, customerCard, replyText);
         if (r.ok) return r;
-        fallbackResult = await sendPushDetailed(fetchImpl, env, record.userId, replyText, fixflowQuickReply(missing));
+        fallbackResult = await sendPushDetailed(fetchImpl, env, record.userId, replyText, fixflowQuickReply(missing, ff.leadId));
         return r;
       }
       // 補送：replyToken 已過期，直接 push 卡片（Flex 被拒退純文字）
@@ -749,6 +763,36 @@ export async function handleScheduled(env, fetchImpl = fetch, now = Date.now(), 
   return result;
 }
 
+// ---------- FixFlow 圖文選單（rich menu 六格） ----------
+// 維修/估價/保養/詢價/緊急送訊息開案件（文字經 classifyFixflow 驗證分類正確），
+// 聯絡撥號示範店家。選單常駐對話下方，與快速回覆（輸入框上方）共存不打架；
+// 一般管家使用時選單也在（示範期同一個 OA），正式交付店家 OA 時即為店家選單。
+export function fixflowRichMenu(shopPhone) {
+  const cellW = [833, 833, 834];
+  const actions = [
+    { type: "message", label: "維修", text: "新案件，自動門門不開想預約維修" },
+    { type: "message", label: "估價", text: "想新裝自動門估價" },
+    { type: "message", label: "保養", text: "自動門保養" },
+    { type: "message", label: "詢價", text: "自動門產品詢價" },
+    { type: "message", label: "緊急", text: "自動門緊急狀況" },
+    { type: "uri", label: "聯絡", uri: telUri(shopPhone) || "tel:+886422911234" },
+  ];
+  return {
+    size: { width: 2500, height: 1686 },
+    selected: true,
+    name: "FixFlow 自動門選單",
+    chatBarText: "自動門服務",
+    areas: actions.map((action, i) => ({
+      bounds: {
+        x: cellW.slice(0, i % 3).reduce((a, b) => a + b, 0),
+        y: Math.floor(i / 3) * 843,
+        width: cellW[i % 3], height: 843,
+      },
+      action,
+    })),
+  };
+}
+
 // ---------- 關鍵字即時回覆層 ----------
 // 精確關鍵字用 replyToken 秒回固定內容：不進 KV 佇列、不耗推播額度。
 // 其餘訊息照舊進佇列由 AI 處理。群組仍須 @ 自己才會到這裡（shouldAccept 先過濾）。
@@ -792,7 +836,7 @@ export function keywordReply(text) {
 // Worker 不直接改提醒狀態（提醒資料在 AI/poller 端，Worker 無從得知）。
 export function reminderCard({ title, detail = "", id = "" } = {}) {
   const safeTitle = String(title || "提醒").slice(0, 60);
-  const safeDetail = String(detail || "").slice(0, 200);
+  const safeDetail = truncateText(detail, 120);
   const safeId = String(id || "").slice(0, 64);
   const body = [
     { type: "text", text: "⏰ " + safeTitle, weight: "bold", size: "lg", wrap: true },
@@ -934,7 +978,7 @@ export async function handleRequest(request, env, fetchImpl = fetch, ctx = null)
   const path = url.pathname;
 
   if (path === "/health" && request.method === "GET") {
-    return jsonResponse({ ok: true, fixflow: "demo-autodoor-remind-2026-12-28" });
+    return jsonResponse({ ok: true, fixflow: "demo-autodoor-richmenu-2026-12-28" });
   }
 
   // FixFlow 老闆通知對象：存 KV，不寫死在公開 repo；示範期設使用者本人
@@ -975,6 +1019,56 @@ export async function handleRequest(request, env, fetchImpl = fetch, ctx = null)
     let list = [];
     try { list = JSON.parse((await env.QUEUE.get(FIXFLOW_DIAG_KEY)) || "[]"); } catch { list = []; }
     return jsonResponse({ ok: true, diag: Array.isArray(list) ? list : [] });
+  }
+
+  // FixFlow 圖文選單建立（Bearer）：圖片由本機腳本 base64 傳入，Worker 用
+  // 既有 LINE token 建選單→上傳圖→設全體預設，token 不出 Cloudflare。
+  // GET 回目前預設選單 id 驗證真的掛上。
+  if (path === "/fixflow/richmenu" && request.method === "GET") {
+    if (!isAuthorized(request, env)) return jsonResponse({ error: "unauthorized" }, 401);
+    const res = await fetchImpl("https://api.line.me/v2/bot/user/all/richmenu", {
+      headers: { Authorization: `Bearer ${env.LINE_CHANNEL_ACCESS_TOKEN}` },
+    }).catch(() => null);
+    let body = {};
+    try { body = res ? await res.json() : {}; } catch { body = {}; }
+    return jsonResponse({
+      ok: Boolean(res && res.ok), status: res ? res.status : 0,
+      defaultRichMenuId: body.richMenuId || null,
+      storedRichMenuId: await env.QUEUE.get("fixflow:richMenuId").catch(() => null),
+    });
+  }
+  if (path === "/fixflow/richmenu" && request.method === "POST") {
+    if (!isAuthorized(request, env)) return jsonResponse({ error: "unauthorized" }, 401);
+    let body;
+    try { body = await request.json(); } catch { return jsonResponse({ error: "invalid json" }, 400); }
+    if (!body.imageBase64) return jsonResponse({ error: "imageBase64 is required" }, 400);
+    const shopPhone = (await env.QUEUE.get(FIXFLOW_SHOP_PHONE_KEY).catch(() => null)) || FIXFLOW_DEFAULT_SHOP_PHONE;
+    const auth = { Authorization: `Bearer ${env.LINE_CHANNEL_ACCESS_TOKEN}` };
+    const createRes = await fetchImpl("https://api.line.me/v2/bot/richmenu", {
+      method: "POST", headers: { ...auth, "Content-Type": "application/json" },
+      body: JSON.stringify(fixflowRichMenu(shopPhone)),
+    }).catch(() => null);
+    let created = {};
+    try { created = createRes ? await createRes.json() : {}; } catch { created = {}; }
+    if (!createRes || !createRes.ok || !created.richMenuId) {
+      return jsonResponse({ ok: false, step: "create", status: createRes ? createRes.status : 0, line: created }, 502);
+    }
+    const richMenuId = created.richMenuId;
+    const binary = Uint8Array.from(atob(body.imageBase64), (c) => c.charCodeAt(0));
+    const upRes = await fetchImpl(`https://api-data.line.me/v2/bot/richmenu/${richMenuId}/content`, {
+      method: "POST", headers: { ...auth, "Content-Type": "image/png" }, body: binary,
+    }).catch(() => null);
+    if (!upRes || !upRes.ok) {
+      return jsonResponse({ ok: false, step: "upload", richMenuId, status: upRes ? upRes.status : 0 }, 502);
+    }
+    const defRes = await fetchImpl(`https://api.line.me/v2/bot/user/all/richmenu/${richMenuId}`, {
+      method: "POST", headers: auth,
+    }).catch(() => null);
+    if (!defRes || !defRes.ok) {
+      return jsonResponse({ ok: false, step: "set-default", richMenuId, status: defRes ? defRes.status : 0 }, 502);
+    }
+    await env.QUEUE.put("fixflow:richMenuId", richMenuId).catch(() => {});
+    return jsonResponse({ ok: true, richMenuId });
   }
 
   // FixFlow 逾時提醒/每日彙總手動觸發（Bearer）：cron 每 5 分鐘自動跑，
@@ -1292,14 +1386,14 @@ export async function handleRequest(request, env, fetchImpl = fetch, ctx = null)
           titleOverride: "📷 客戶補照片", altTextOverride: ownerPhotoText,
         });
         const [replyResult, ownerResult] = await Promise.all([
-          sendReplyDetailed(fetchImpl, env, event.replyToken, replyText, fixflowQuickReply(missing)),
+          sendReplyDetailed(fetchImpl, env, event.replyToken, replyText, fixflowQuickReply(missing, target.leadId)),
           shouldNotifyOwner
             ? sendPushMessagesDetailed(fetchImpl, env, ownerId, [ownerPhotoCard], ownerPhotoText)
             : Promise.resolve({ ok: false, status: 0, error: "not-notified", attempts: 0 }),
         ]);
         let fallbackResult = { ok: false, status: 0, error: "not-needed", attempts: 0 };
         if (!replyResult.ok) {
-          fallbackResult = await sendPushDetailed(fetchImpl, env, imgUserId, replyText, fixflowQuickReply(missing));
+          fallbackResult = await sendPushDetailed(fetchImpl, env, imgUserId, replyText, fixflowQuickReply(missing, target.leadId));
         }
         const updated = {
           ...target, photos,

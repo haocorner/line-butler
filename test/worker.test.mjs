@@ -159,7 +159,7 @@ test("/push：需 Bearer，呼叫 LINE push API 並回傳結果", async () => {
 test("/health：免授權回 ok，不洩漏設定", async () => {
   const res = await handleRequest(new Request("https://w/health"), mockEnv(mockKV()));
   assert.equal(res.status, 200);
-  assert.deepEqual(await res.json(), { ok: true, fixflow: "demo-autodoor-remind-2026-12-28" });
+  assert.deepEqual(await res.json(), { ok: true, fixflow: "demo-autodoor-richmenu-2026-12-28" });
 });
 
 test("/queue：沒訊息時不呼叫 KV list（省免費額度）；ack 不撤旗標、旗標夠舊才撤", async () => {
@@ -1241,4 +1241,58 @@ test("建案寫案件索引 completeAt；remind-check 端點授權＋offset 觸�
   assert.equal(body.ok, true);
   assert.deepEqual(body.reminded, [caseInfo.leadId]);
   assert.ok(calls.some((c) => JSON.parse(c.opts.body).to === "U-owner"));
+});
+
+test("圖文選單：六格動作分類正確、聯絡撥號、bounds 不重疊", async () => {
+  const { fixflowRichMenu, classifyFixflow, isFixflowText } = await import("../worker.js");
+  const menu = fixflowRichMenu("04-2291-1234");
+  assert.deepEqual(menu.size, { width: 2500, height: 1686 });
+  assert.equal(menu.areas.length, 6);
+  const expect = ["自動門維修", "新裝估價", "保養維護", "產品詢價", "緊急"];
+  menu.areas.slice(0, 5).forEach((area, i) => {
+    assert.equal(area.action.type, "message");
+    assert.ok(isFixflowText(area.action.text), area.action.text);
+    assert.equal(classifyFixflow(area.action.text).category, expect[i], area.action.text);
+  });
+  assert.equal(classifyFixflow(menu.areas[4].action.text).emergency, true);
+  assert.equal(menu.areas[5].action.type, "uri");
+  assert.equal(menu.areas[5].action.uri, "tel:+886422911234");
+  // bounds：3 欄寬度加總 2500、2 列各 843、不重疊
+  assert.equal(menu.areas[0].bounds.width + menu.areas[1].bounds.width + menu.areas[2].bounds.width, 2500);
+  assert.equal(menu.areas[3].bounds.y, 843);
+});
+
+test("圖文選單端點：授權＋建選單→上傳圖→設預設→查詢預設", async () => {
+  const kv = mockKV();
+  const env = mockEnv(kv);
+  const calls = [];
+  const fetchImpl = async (url, opts = {}) => {
+    calls.push({ url, opts });
+    if (url.endsWith("/v2/bot/richmenu") && opts.method === "POST") {
+      return new Response(JSON.stringify({ richMenuId: "richmenu-test-1" }), { status: 200 });
+    }
+    if (url.endsWith("/v2/bot/user/all/richmenu") && !opts.method) {
+      return new Response(JSON.stringify({ richMenuId: "richmenu-test-1" }), { status: 200 });
+    }
+    return new Response("{}", { status: 200 });
+  };
+  const noAuth = await handleRequest(new Request("https://worker.example/fixflow/richmenu", {
+    method: "POST", body: "{}",
+  }), env, fetchImpl);
+  assert.equal(noAuth.status, 401);
+  const imgB64 = Buffer.from([0x89, 0x50, 0x4e, 0x47]).toString("base64");
+  const ok = await handleRequest(new Request("https://worker.example/fixflow/richmenu", {
+    method: "POST", headers: { Authorization: `Bearer ${QUEUE_TOKEN}` },
+    body: JSON.stringify({ imageBase64: imgB64 }),
+  }), env, fetchImpl);
+  assert.equal(ok.status, 200);
+  assert.deepEqual(await ok.json(), { ok: true, richMenuId: "richmenu-test-1" });
+  assert.ok(calls.some((c) => c.url.includes("api-data.line.me") && c.url.includes("/content")));
+  assert.ok(calls.some((c) => c.url.endsWith("/v2/bot/user/all/richmenu/richmenu-test-1")));
+  assert.equal(kv.store.get("fixflow:richMenuId"), "richmenu-test-1");
+  const status = await handleRequest(new Request("https://worker.example/fixflow/richmenu", {
+    headers: { Authorization: `Bearer ${QUEUE_TOKEN}` },
+  }), env, fetchImpl);
+  const statusBody = await status.json();
+  assert.equal(statusBody.defaultRichMenuId, "richmenu-test-1");
 });
