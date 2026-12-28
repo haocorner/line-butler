@@ -322,11 +322,11 @@ async function sendReplyMessages(fetchImpl, env, replyToken, messages) {
 }
 
 async function sendReply(fetchImpl, env, replyToken, text, withQuickReply = false) {
-  if (!replyToken || !env.LINE_CHANNEL_ACCESS_TOKEN) return;
-  const message = { type: "text", text };
-  if (withQuickReply) message.quickReply = QUICK_REPLY;
-  try {
-    await fetchImpl(LINE_REPLY_URL, {
+  if (!replyToken || !env.LINE_CHANNEL_ACCESS_TOKEN) return false;
+  const attempt = async (quick) => {
+    const message = { type: "text", text };
+    if (quick) message.quickReply = QUICK_REPLY;
+    const res = await fetchImpl(LINE_REPLY_URL, {
       method: "POST",
       headers: {
         "Content-Type": "application/json",
@@ -334,9 +334,30 @@ async function sendReply(fetchImpl, env, replyToken, text, withQuickReply = fals
       },
       body: JSON.stringify({ replyToken, messages: [message] }),
     });
+    return Boolean(res && res.ok);
+  };
+  try {
+    if (await attempt(withQuickReply)) return true;
+    // 帶快速回覆按鈕被拒時，退回純文字再試一次（2026-12-28 秒回遺失教訓：
+    // 舊版不看回應狀態，失敗也無聲無息）
+    if (withQuickReply) return await attempt(false);
+    return false;
   } catch {
-    // 忽略：秒回失敗不影響佇列流程
+    try { return await attempt(false); } catch { return false; }
   }
+}
+
+// pending 旗標值存寫入時間戳：/queue 列到空時，只有旗標夠舊才清，
+// 避免 KV 最終一致性下「新訊息已寫、list 還看不到」就把旗標清掉，
+// 之後 poller 以為佇列空、訊息卡死到每小時 full 自我修復（2026-12-28 實測）。
+async function markPending(env) {
+  for (let i = 0; i < 2; i++) {
+    try {
+      await env.QUEUE.put(PENDING_KEY, String(Date.now()), { expirationTtl: QUEUE_TTL_SECONDS });
+      return true;
+    } catch { /* 重試一次 */ }
+  }
+  return false;
 }
 
 // ---------- 授權 ----------
@@ -359,7 +380,7 @@ export async function handleRequest(request, env, fetchImpl = fetch) {
   const path = url.pathname;
 
   if (path === "/health" && request.method === "GET") {
-    return jsonResponse({ ok: true, fixflow: "demo-autodoor-2026-12-28" });
+    return jsonResponse({ ok: true, fixflow: "demo-autodoor-fix1-2026-12-28" });
   }
 
   // FixFlow 結案：agent 處理完且資料齊全後關閉未結案件，下一筆維修開新案
@@ -395,10 +416,10 @@ export async function handleRequest(request, env, fetchImpl = fetch) {
         await env.QUEUE.put(key, JSON.stringify(postbackQueueRecord(event, parsed)), {
           expirationTtl: QUEUE_TTL_SECONDS,
         });
-        await env.QUEUE.put(PENDING_KEY, "1", { expirationTtl: QUEUE_TTL_SECONDS });
         accepted++;
         const label = parsed.action === "done" ? "完成" : "延後一天";
         await sendReply(fetchImpl, env, event.replyToken, `好，記下了：${label}。我處理完再跟你確認。`, true);
+        await markPending(env);
         continue;
       }
       if (!shouldAccept(event)) continue; // 沒 @ 的群組訊息：丟棄、不儲存
@@ -465,11 +486,11 @@ export async function handleRequest(request, env, fetchImpl = fetch) {
           await env.QUEUE.put(queueKey(event), JSON.stringify(record), {
             expirationTtl: QUEUE_TTL_SECONDS,
           });
-          await env.QUEUE.put(PENDING_KEY, "1", { expirationTtl: QUEUE_TTL_SECONDS });
           accepted++;
           await sendReply(fetchImpl, env, event.replyToken, fixflowReply({
             leadId, isNew, missing, emergency: cls.emergency, safety: cls.safety,
           }), true);
+          await markPending(env);
           continue;
         }
       }
@@ -488,19 +509,20 @@ export async function handleRequest(request, env, fetchImpl = fetch) {
       await env.QUEUE.put(key, JSON.stringify(toQueueRecord(event)), {
         expirationTtl: QUEUE_TTL_SECONDS,
       });
-      await env.QUEUE.put(PENDING_KEY, "1", { expirationTtl: QUEUE_TTL_SECONDS });
       accepted++;
       // 秒回（reply 不扣額度）＋快速回覆按鈕；失敗不影響已存佇列
       await sendReply(fetchImpl, env, event.replyToken, ACK_TEXT, true);
+      await markPending(env);
     }
     return jsonResponse({ ok: true, accepted });
   }
 
   if (path === "/queue" && request.method === "GET") {
     if (!isAuthorized(request, env)) return jsonResponse({ error: "unauthorized" }, 401);
+    let pending = null;
     if (url.searchParams.get("full") !== "1") {
-      const pending = await env.QUEUE.get(PENDING_KEY);
-      if (pending !== "1") return jsonResponse({ ok: true, count: 0, messages: [] });
+      pending = await env.QUEUE.get(PENDING_KEY);
+      if (!pending) return jsonResponse({ ok: true, count: 0, messages: [] });
     }
     const listed = await env.QUEUE.list();
     const messages = [];
@@ -517,7 +539,14 @@ export async function handleRequest(request, env, fetchImpl = fetch) {
       messages.push({ key: name, ...record });
     }
     messages.sort((a, b) => a.key.localeCompare(b.key));
-    if (messages.length === 0) await env.QUEUE.delete(PENDING_KEY);
+    if (messages.length === 0) {
+      // 旗標夠舊（>180 秒）或舊版 "1" 才清；新旗標保留等 KV 一致性跟上，
+      // 下一輪 poll 會再 list，不會卡死（2026-12-28 FF-001 卡住根源）
+      const pendingTs = parseInt(pending || "", 10);
+      if (!pending || pending === "1" || !(pendingTs > 0) || Date.now() - pendingTs > 180000) {
+        await env.QUEUE.delete(PENDING_KEY);
+      }
+    }
     return jsonResponse({ ok: true, count: messages.length, messages });
   }
 
@@ -533,9 +562,8 @@ export async function handleRequest(request, env, fetchImpl = fetch) {
     for (const key of keys) {
       if (typeof key === "string" && key && !isInternalKey(key)) await env.QUEUE.delete(key);
     }
-    const listed = await env.QUEUE.list();
-    if (!listed.keys.some(({ name }) => !isInternalKey(name)))
-      await env.QUEUE.delete(PENDING_KEY);
+    // 不在 ack 清 pending：ack 的 list 看不到剛寫入的新訊息時會誤清旗標，
+    // 新訊息就卡死（2026-12-28 實測）。旗標由 /queue 列空且夠舊時清。
     return jsonResponse({ ok: true, deleted: keys.length });
   }
 

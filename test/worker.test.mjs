@@ -159,10 +159,10 @@ test("/push：需 Bearer，呼叫 LINE push API 並回傳結果", async () => {
 test("/health：免授權回 ok，不洩漏設定", async () => {
   const res = await handleRequest(new Request("https://w/health"), mockEnv(mockKV()));
   assert.equal(res.status, 200);
-  assert.deepEqual(await res.json(), { ok: true, fixflow: "demo-autodoor-2026-12-28" });
+  assert.deepEqual(await res.json(), { ok: true, fixflow: "demo-autodoor-fix1-2026-12-28" });
 });
 
-test("/queue：沒訊息時不呼叫 KV list（省免費額度）；ack 清空後撤旗標", async () => {
+test("/queue：沒訊息時不呼叫 KV list（省免費額度）；ack 不撤旗標、旗標夠舊才撤", async () => {
   const kv = mockKV();
   const env = mockEnv(kv);
   const auth = { headers: { Authorization: `Bearer ${QUEUE_TOKEN}` } };
@@ -180,7 +180,7 @@ test("/queue：沒訊息時不呼叫 KV list（省免費額度）；ack 清空�
   assert.equal(list.count, 1);
   assert.equal(kv.listCalls, 1);
 
-  // ack 清空：旗標撤掉，之後 /queue 又回到不 list
+  // ack 清空訊息但不撤旗標（防競態誤清新訊息旗標，2026-12-28）
   await handleRequest(
     new Request("https://w/ack", {
       method: "POST",
@@ -189,10 +189,15 @@ test("/queue：沒訊息時不呼叫 KV list（省免費額度）；ack 清空�
     }),
     env,
   );
-  assert.equal(kv.store.size, 0);
-  const before = kv.listCalls;
+  assert.equal(kv.store.size, 1); // 只剩 pending 旗標
+  // 旗標夠舊後 /queue 列空撤旗標，之後又回到不 list
+  kv.store.set("__pending__", String(Date.now() - 200000));
   const res = await handleRequest(new Request("https://w/queue", auth), env);
   assert.equal((await res.json()).count, 0);
+  assert.equal(kv.store.size, 0);
+  const before = kv.listCalls;
+  const res2 = await handleRequest(new Request("https://w/queue", auth), env);
+  assert.equal((await res2.json()).count, 0);
   assert.equal(kv.listCalls, before);
 });
 
@@ -401,4 +406,66 @@ test("FixFlow 邊界：群組維修訊息不走接單；/queue 不列內部 key�
   assert.equal((await close.json()).ok, true);
   const r = await postWebhook(env, [textEvent({ text: "鐵捲門門異音", id: "ff5b" })]);
   assert.match(JSON.parse(r.calls[0].opts.body).messages[0].text, /FF-\d{8}-002/);
+});
+
+test("FixFlow 實測情境：先傳「維修」再傳完整維修訊息，兩則都有秒回、併同一案", async () => {
+  const kv = mockKV();
+  const env = mockEnv(kv);
+  const r1 = await postWebhook(env, [textEvent({ text: "維修", id: "ff6a" })]);
+  assert.match(JSON.parse(r1.calls[0].opts.body).messages[0].text, /FF-\d{8}-001/);
+  const r2 = await postWebhook(env, [
+    textEvent({ text: "自動門感應不到人，門不開，想預約維修", id: "ff6b" }),
+  ]);
+  const reply2 = JSON.parse(r2.calls[0].opts.body).messages[0].text;
+  assert.match(reply2, /併入案件 FF-\d{8}-001/);
+  assert.match(reply2, /公司或門市名稱/);
+  const auth = { headers: { Authorization: `Bearer ${QUEUE_TOKEN}` } };
+  const list = await (await handleRequest(new Request("https://w/queue", auth), env)).json();
+  assert.equal(list.count, 2);
+});
+
+test("pending 旗標競態：ack 不清旗標；新旗標列空不清、舊旗標才清", async () => {
+  const kv = mockKV();
+  const env = mockEnv(kv);
+  await postWebhook(env, [textEvent({ text: "自動門不開", id: "ff7a" })]);
+  const auth = { headers: { Authorization: `Bearer ${QUEUE_TOKEN}` } };
+  const list1 = await (await handleRequest(new Request("https://w/queue", auth), env)).json();
+  assert.equal(list1.count, 1);
+  // ack 已處理訊息後，旗標必須還在（新訊息可能正寫入、list 看不到）
+  await handleRequest(new Request("https://w/ack", {
+    method: "POST", headers: { ...auth.headers, "Content-Type": "application/json" },
+    body: JSON.stringify({ keys: [list1.messages[0].key] }),
+  }), env);
+  assert.ok(kv.store.has("__pending__"));
+  // 佇列空但旗標新（<180 秒）：不清，下一輪再 list
+  const list2 = await (await handleRequest(new Request("https://w/queue", auth), env)).json();
+  assert.equal(list2.count, 0);
+  assert.ok(kv.store.has("__pending__"));
+  // 旗標夠舊：清掉，之後 /queue 直接回空不 list
+  kv.store.set("__pending__", String(Date.now() - 200000));
+  await handleRequest(new Request("https://w/queue", auth), env);
+  assert.equal(kv.store.has("__pending__"), false);
+});
+
+test("秒回失敗重試：帶快速回覆被拒時退回純文字再送", async () => {
+  const kv = mockKV();
+  const env = mockEnv(kv);
+  const ev = textEvent({ text: "自動門感應不到人，門不開，想預約維修", id: "ff8" });
+  const body = JSON.stringify({ destination: "Uxxx", events: [ev] });
+  const calls = [];
+  const fetchImpl = async (url, opts) => {
+    calls.push(JSON.parse(opts.body));
+    return new Response("{}", { status: calls.length === 1 ? 400 : 200 });
+  };
+  const req = new Request("https://worker.example/webhook", {
+    method: "POST",
+    headers: { "Content-Type": "application/json", "X-Line-Signature": sign(body) },
+    body,
+  });
+  const res = await handleRequest(req, env, fetchImpl);
+  assert.equal(res.status, 200);
+  assert.equal(calls.length, 2);
+  assert.ok(calls[0].messages[0].quickReply);
+  assert.equal(calls[1].messages[0].quickReply, undefined);
+  assert.match(calls[1].messages[0].text, /FF-\d{8}-001/);
 });
