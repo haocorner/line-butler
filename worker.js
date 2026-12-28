@@ -105,6 +105,7 @@ export const DEFAULT_SHOP_CONFIG = {
     "LTN", "HOTRON", "感應器", "機組", "詢價", "估價", "保養", "新機安裝",
     "遙控器沒反應", "感應不到", "門卡住", "門不開", "門不關", "門異音", "門馬達",
     "刷卡門禁", "門禁", "門感應", "門片", "裝門", "換門", "維修", "修理",
+    "遙控器壞了", "馬達壞了", "門很慢",
     "鐵捲門", "捲門", "車庫門",
   ],
   triggerPrefixes: ["維修"],
@@ -133,7 +134,8 @@ export const DEFAULT_SHOP_CONFIG = {
   productTypes: ["自動門", "感應門", "電動門", "玻璃門", "鐵捲門", "車庫門", "捲門"],
   symptoms: ["夾到人", "門掉下來", "門失控", "冒煙", "漏電", "感應不到", "感應很慢", "反應很慢",
     "遙控器沒反應", "遙控沒反應", "門不開", "門不關", "開不起來", "關不起來", "無法開啟",
-    "無法關閉", "門卡住", "卡住", "門異音", "異音", "一直開著", "一直關不起來", "不會動", "沒反應", "不開", "不關"],
+    "無法關閉", "門卡住", "卡住", "門異音", "異音", "一直開著", "一直關不起來", "不會動", "沒反應", "不開", "不關",
+    "遙控器壞了", "馬達壞了", "門很慢", "遙控器壞", "馬達壞"],
   // 追問欄位（順序即追問順序）；label=缺項全名，short=口語短版
   followupFields: [
     { key: "need", label: "需求（新裝/換機/想問的產品型號）", short: "想裝什麼樣的門" },
@@ -181,16 +183,16 @@ export const DEFAULT_SHOP_CONFIG = {
   },
   welcomeText: "你好，這裡是自動門服務。門有狀況直接傳訊息或點下方選單，我先幫你登記，店家確認後會跟你聯絡。急的話點「緊急」，先切電源、有人受傷打 119。",
   exampleText: "自動門門不開",
-  reminders: { afterMinutes: 30, emergencyMinutes: 10, max: 2, dailySummaryHourTaipei: 9 },
+  reminders: { afterMinutes: 30, emergencyMinutes: 10, max: 2, secondGapMinutes: 120, dailySummaryHourTaipei: 9, dailySummaryHour: 9 },
   // 助理回覆六項（2026-12-28 使用者拍板全加）：每項可開關/調參數。
   // 額度：完工推播 1 則/件、保養提醒 1 則/件、不滿意通知老闆 1 則、
   // 找真人通知老闆 1 則、資訊修改通知老闆 1 則；確認/評分 reply 不扣額度。
   features: {
     humanHandoff: { enabled: true,
       keywords: ["找真人", "真人客服", "真人接手", "跟老闆講", "找老闆", "客服人員", "人工客服", "轉人工", "不要機器人"] },
-    completionReport: { enabled: true },
+    completionReport: { enabled: true, text: "" },
     satisfaction: { enabled: true },
-    maintenanceReminder: { enabled: true, days: 180 },
+    maintenanceReminder: { enabled: true, days: 180, text: "" },
     infoConfirm: { enabled: true },
     // 非營業時間成立回覆講明何時聯絡（預設週一至週六 09:00–18:00，
     // 週日休息；下班後/週日→「明天早上9:00後聯絡」，可設定）
@@ -208,15 +210,32 @@ function mergeShopConfig(base, override) {
   }
   return out;
 }
+// 深層剔除秘密欄位（事故：shop-config 巢狀 apiKey/secret/token 曾原樣存 KV/回傳）
+export function stripShopSecrets(value) {
+  if (Array.isArray(value)) return value.map(stripShopSecrets);
+  if (!value || typeof value !== "object") return value;
+  const out = {};
+  for (const [k, v] of Object.entries(value)) {
+    if (/secret|token|password|api[_-]?key/i.test(k)) continue;
+    out[k] = stripShopSecrets(v);
+  }
+  return out;
+}
 // 套用覆蓋設定（env JSON 或 KV）；回傳目前設定。秘密欄位不接受。
+// configureShop(null) 明確重置預設（事故：傳 null 曾保留上一家店設定）。
 export function configureShop(override) {
   let o = override;
   if (typeof o === "string") { try { o = JSON.parse(o); } catch { o = null; } }
-  if (o && typeof o === "object") {
-    const clean = { ...o };
-    for (const k of Object.keys(clean)) if (/secret|token|password|api[_-]?key/i.test(k)) delete clean[k];
-    SHOP_CONFIG = mergeShopConfig(structuredClone(DEFAULT_SHOP_CONFIG), clean);
+  if (!o || typeof o !== "object" || Array.isArray(o)) {
+    SHOP_CONFIG = structuredClone(DEFAULT_SHOP_CONFIG);
+    return SHOP_CONFIG;
   }
+  const clean = stripShopSecrets(o);
+  if (clean.reminders && clean.reminders.dailySummaryHour !== undefined
+      && clean.reminders.dailySummaryHourTaipei === undefined) {
+    clean.reminders.dailySummaryHourTaipei = clean.reminders.dailySummaryHour;
+  }
+  SHOP_CONFIG = mergeShopConfig(structuredClone(DEFAULT_SHOP_CONFIG), clean);
   return SHOP_CONFIG;
 }
 export function resetShopConfig() { SHOP_CONFIG = structuredClone(DEFAULT_SHOP_CONFIG); return SHOP_CONFIG; }
@@ -286,17 +305,21 @@ export function extractFixflowInfo(text) {
   const t = String(text || "")
     .replace(/[０-９]/g, (c) => String.fromCharCode(c.charCodeAt(0) - 0xfee0))
     .replace(/[－–—]/g, "-");
-  const phoneMatch = t.match(/09\d{2}[-\s]?\d{3}[-\s]?\d{3}/) || t.match(/0\d{1,2}-\d{6,8}/);
+  const intlPhone = t.match(/\+?886[-\s]?9\d{2}[-\s]?\d{3}[-\s]?\d{3}/);
+  const phoneMatch = intlPhone || t.match(/09\d{2}[-\s]?\d{3}[-\s]?\d{3}/) || t.match(/0\d{1,2}-\d{6,8}/);
   const areaMatch =
-    t.match(/([\u4e00-\u9fff]{2,3}[市縣]\s*[\u4e00-\u9fff]{1,3}[區鄉鎮])/) ||
-    t.match(/([\u4e00-\u9fff]{1,3}區)/);
+    t.match(/([\u4e00-\u9fff]{2,3}[市縣]\s*[\u4e00-\u9fff]{1,3}[區鄉鎮市])/) ||
+    t.match(/([\u4e00-\u9fff]{1,3}[區鄉鎮])/);
   // 完整地址保留（市區＋路街段巷弄號），師傅導航不用再問一次
-  const addressMatch = t.match(/([\u4e00-\u9fff]{2,3}[市縣][\u4e00-\u9fff]{1,3}[區鄉鎮][^\s，。,、]{0,24}?(?:路|街|大道)(?:[一二三四五六七八九十\d]+段)?(?:\d+巷)?(?:\d+弄)?\d+號(?:之\d+)?(?:\d+樓)?)/)
+  const addressMatch = t.match(/([\u4e00-\u9fff]{2,3}[市縣][\u4e00-\u9fff]{1,3}[區鄉鎮市][^\s，。,、]{0,24}?(?:路|街|大道)(?:[一二三四五六七八九十\d]+段)?(?:\d+巷)?(?:\d+弄)?\d+號(?:之\d+)?(?:\d+樓)?)/)
     // 分開補路名門牌（先給台中市北屯區、再給太原路三段100號）也要抓，
     // 之後與 area 合併成完整地址；只給路名沒門牌不算完整。
+    || t.match(/([\u4e00-\u9fff]{1,3}[區鄉鎮市][^\s，。,、]{0,16}?(?:路|街|大道)(?:[一二三四五六七八九十\d]+段)?(?:\d+巷)?(?:\d+弄)?\d+號(?:之\d+)?(?:\d+樓)?)/)
     || t.match(/([\u4e00-\u9fff]{1,8}?(?:路|街|大道)(?:[一二三四五六七八九十\d]+段)?\s*(?:\d+巷)?\s*(?:\d+弄)?\s*\d+\s*號(?:之\d+)?(?:\d+樓)?)/);
+  // 「今天」單獨出現不算方便時間（事故：今天傳的訊息被誤判已給時間），
+  // 要有今天下午/明天早上/週五晚上/今天3點等明確時段。
   const timeMatch = t.match(
-    /((?:今天|明天|後天|下週[一二三四五六日天]|週[一二三四五六日天])\s*(?:早上|上午|中午|下午|晚上|傍晚)?\s*(?:\d{1,2}\s*點(?:半|\d{1,2}分)?)?|(?:早上|上午|中午|下午|晚上|傍晚)\s*(?:\d{1,2}\s*點(?:半|\d{1,2}分)?)?|\d{1,2}\s*點(?:半|\d{1,2}分)?)/,
+    /((?:今天|明天|後天|下週[一二三四五六日天]|週[一二三四五六日天])\s*(?:(?:早上|上午|中午|下午|晚上|傍晚)\s*(?:\d{1,2}\s*點(?:半|\d{1,2}分)?)?|\d{1,2}\s*點(?:半|\d{1,2}分)?)|(?:早上|上午|中午|下午|晚上|傍晚)\s*(?:\d{1,2}\s*點(?:半|\d{1,2}分)?)?|\d{1,2}\s*點(?:半|\d{1,2}分)?)/,
   );
   const preferredTime = timeMatch ? timeMatch[1].replace(/\s+/g, "") : "";
   const doorRe = configPattern(SHOP_CONFIG.productTypes); const doorTypeMatch = doorRe ? t.match(doorRe) : null;
@@ -307,9 +330,9 @@ export function extractFixflowInfo(text) {
     t.match(/(?:公司|門市|店名|單位)(?:名稱)?[：:]+([^\s，。,、]{2,20})/);
   // 聯絡人姓名（住宅客戶沒有公司名）：「我是○○」「姓名：○○」，
   // 或合併訊息開頭 2-4 字中文名接電話/地址（例：張柏芝 0912-123-456 台中市…）
-  const nameStop = /^(自動|感應|電動|玻璃|鐵捲|車庫|維修|修理|保養|緊急|簡易|新機|想|門|今天|明天|後天|方便|謝謝|地址|電話|地點|公司|門市)/;
+  const nameStop = /^(自動|感應|電動|玻璃|鐵捲|車庫|維修|修理|保養|緊急|簡易|新機|想|門|今天|明天|後天|方便|謝謝|感謝|地址|電話|地點|公司|門市|另外|併入|取消|不用|真人|客服|嗯|喔|哦|啊|欸|哈|好)/;
   let contactName = "";
-  const explicitName = t.match(/(?:我是|我叫|姓名|聯絡人|聯絡姓名)[：:\s]*([\u4e00-\u9fff]{2,4})/);
+  const explicitName = t.match(/(?:名字改成|名字改|姓名改成|姓名改|聯絡人改成|聯絡人改|改名為|改名|我是|我叫|姓名|聯絡人|聯絡姓名)[：:\s]*([\u4e00-\u9fff]{2,4})/);
   if (explicitName && !nameStop.test(explicitName[1])) contactName = explicitName[1];
   if (!contactName && !companyMatch) {
     const leadName = t.trim().match(/^([\u4e00-\u9fff]{2,4})(?=[\s，。,、]+(?:09\d|0\d{1,2}-|[\u4e00-\u9fff]{2,3}[市縣]))/);
@@ -324,8 +347,19 @@ export function extractFixflowInfo(text) {
       contactName = beforePhone[1];
     }
   }
+  if (!contactName && !companyMatch) {
+    // 只傳姓名（事故：補充只傳「張柏芝」抓不到）：整則 2-4 字中文且非關鍵字
+    const only = t.trim();
+    if (/^[\u4e00-\u9fff]{2,4}$/.test(only) && !nameStop.test(only)
+        && !/(市|縣|區|路|街|門|店|卡住|異音|壞了|很慢)$/.test(only)
+        && !(SHOP_CONFIG.keywords || []).includes(only)
+        && !/^(.)\1+$/.test(only)) contactName = only;
+  }
   return {
-    phone: phoneMatch ? phoneMatch[0].replace(/[-\s]/g, "") : "",
+    phone: phoneMatch
+      ? (intlPhone ? "0" + phoneMatch[0].replace(/[^\d]/g, "").replace(/^886/, "")
+                     : phoneMatch[0].replace(/[-\s]/g, ""))
+      : "",
     area: areaMatch ? areaMatch[1].replace(/\s+/g, "") : "",
     address: addressMatch ? addressMatch[1].replace(/\s+/g, "") : "",
     preferredTime,
@@ -343,8 +377,20 @@ export function fixflowFullAddress(info = {}) {
   const area = String(info.area || "").replace(/\s+/g, "");
   const roadNo = /(?:路|街|大道)(?:[一二三四五六七八九十\d]+段)?(?:\d+巷)?(?:\d+弄)?\d+號/.test(address);
   if (!roadNo) return "";
-  if (/[市縣].*[區鄉鎮]/.test(address)) return address;
-  if (area && /[市縣].*[區鄉鎮]/.test(area)) return area + address;
+  // 縣轄市（台東縣台東市）與區+路名門牌（北屯區太原路100號）都算齊；
+  // 只有路名門牌、沒有區/鄉/鎮/市不算（近失例）。
+  if (/[市縣][\u4e00-\u9fff]{1,3}[區鄉鎮市]/.test(address)) return address;
+  if (/^[\u4e00-\u9fff]{1,3}[區鄉鎮].*(?:路|街|大道)/.test(address)) {
+    return area && /[市縣]/.test(area) && !address.startsWith(area.slice(-3))
+      ? area + address.replace(/^[\u4e00-\u9fff]{1,3}[區鄉鎮]/, "") : address;
+  }
+  if (area && /[區鄉鎮市]$/.test(area)) {
+    // area 與 address 開頭重疊（台東市＋台東市中正路）去重合併
+    for (let n = Math.min(area.length, address.length); n >= 2; n--) {
+      if (address.startsWith(area.slice(-n))) return area + address.slice(n);
+    }
+    return area + address;
+  }
   return "";
 }
 export function fixflowDisplayAddress(info = {}) {
@@ -410,7 +456,12 @@ export function fixflowReceivedLabels(prevInfo = {}, info = {}) {
 }
 
 export function isPoliteText(text) {
-  return /^(謝謝|謝謝你|感謝|好|好的|好喔|OK|ok|Ok|收到|了解|知道了|麻煩你了|辛苦了)[。！!~～\s]*$/.test(String(text || "").trim());
+  return /^(謝謝您|謝謝你喔|謝謝你|謝謝|感謝您|感謝你|感謝|好|好的|好喔|OK|ok|Ok|收到|了解|知道了|麻煩你了|麻煩您了|辛苦了|好的謝謝|好謝謝)[。！!~～\s]*$/.test(String(text || "").trim());
+}
+export function isCancelCaseText(text) {
+  const t = String(text || "").trim();
+  if (/取消.*提醒|提醒.*取消/.test(t)) return false; // 管家取消提醒不取消案件
+  return /取消這件|取消案件|取消登記|取消預約|不用了|不需要了|先不用了|不用修了|不修了/.test(t);
 }
 
 // 助理回覆六項開關（SHOP_CONFIG.features，缺設定視為開）
@@ -497,13 +548,13 @@ export function fixflowReply({ leadId, isNew, missing, emergency, safety, catego
 // 行業內容（關鍵字 FIXFLOW_KEYWORDS、分類 classifyFixflow、簡易排除卡、
 // 選單圖）目前寫在程式，換行業改這幾處，見 README 模組手冊。
 export const FIXFLOW_MODULE = {
-  version: "module-replies-2026-12-28",
+  version: "module-finalfix-2026-12-28",
   get industry() { return SHOP_CONFIG.industry; },
   get casePrefix() { return SHOP_CONFIG.casePrefix; },
   get remindAfterMinutes() { return SHOP_CONFIG.reminders.afterMinutes; },
   get remindEmergencyMinutes() { return SHOP_CONFIG.reminders.emergencyMinutes; },
   get remindMax() { return SHOP_CONFIG.reminders.max; },
-  get dailySummaryHourTaipei() { return SHOP_CONFIG.reminders.dailySummaryHourTaipei; },
+  get dailySummaryHourTaipei() { const r = SHOP_CONFIG.reminders || {}; const h = r.dailySummaryHourTaipei ?? r.dailySummaryHour; return Number.isFinite(h) && h >= 0 && h <= 23 ? h : 9; },
 };
 export const FIXFLOW_OWNER_KEY = "fixflow:owner";
 export const FIXFLOW_OWNER_BIND_CODE_KEY = "fixflow:ownerBindCode";
@@ -546,6 +597,89 @@ export async function loadOwnerTargets(env, stage = "new") {
   return resolveOwnerTargets({ ...(await loadOwnerConfig(env)), stage });
 }
 
+// 狀態只進不退（事故：舊同步/舊 postback 把已完成洗回待處理復活提醒）
+export const FIXFLOW_STATUS_RANK = { "待處理": 0, "已聯絡": 1, "已完成": 2, "已關閉": 2, "已取消": 2 };
+export function fixflowStatusRank(status) { return FIXFLOW_STATUS_RANK[status] ?? 0; }
+export function fixflowAdvanceStatus(current, next) {
+  if (!next) return current || "待處理";
+  if (!current) return next;
+  return fixflowStatusRank(next) > fixflowStatusRank(current) ? next : current;
+}
+export function fixflowCasePrefix() {
+  const raw = String(SHOP_CONFIG.casePrefix || "FF").replace(/[^A-Za-z0-9]/g, "").slice(0, 8);
+  return raw || "FF";
+}
+export function fixflowLeadId(stamp, seq) {
+  return `${fixflowCasePrefix()}-${stamp}-${String(seq).padStart(3, "0")}`;
+}
+export async function listKvKeys(env, opts = {}) {
+  const names = [];
+  let cursor;
+  do {
+    const page = await env.QUEUE.list({ limit: 1000, ...opts, ...(cursor ? { cursor } : {}) });
+    for (const key of (page && page.keys) || []) names.push(key.name);
+    cursor = page && page.list_complete === false ? page.cursor : null;
+  } while (cursor);
+  return names;
+}
+export function mergeMessageLists(a = [], b = []) {
+  const out = []; const seen = new Set();
+  for (const m of [...(a || []), ...(b || [])]) {
+    const key = String(m);
+    if (seen.has(key)) continue;
+    seen.add(key); out.push(m);
+  }
+  return out.slice(-30);
+}
+export function mergeHistoryLists(a = [], b = []) {
+  const out = []; const seen = new Set();
+  for (const h of [...(a || []), ...(b || [])].sort((x, y) => (x.at || 0) - (y.at || 0))) {
+    const key = `${h.at}|${h.label}`;
+    if (seen.has(key)) continue;
+    seen.add(key); out.push(h);
+  }
+  return out.slice(-30);
+}
+function mergedInfoConfirmed(a, b) {
+  const confAt = Math.max(a.confirmedAt || 0, b.confirmedAt || 0);
+  const corrAt = Math.max(a.correctionAt || 0, b.correctionAt || 0);
+  return confAt > 0 && confAt >= corrAt && Boolean(a.infoConfirmed || b.infoConfirmed);
+}
+// D1/KV 同案合併：狀態取較新、旗標 OR、messages 合併去重，不讓舊值蓋新值
+export function mergeFixflowCasePair(a, b) {
+  if (!a) return b; if (!b) return a;
+  const newer = (b.updatedAt || 0) >= (a.updatedAt || 0) ? b : a;
+  const older = newer === b ? a : b;
+  const status = fixflowAdvanceStatus(a.status, b.status);
+  const info = { ...(older.info || {}) };
+  for (const [k, v] of Object.entries(newer.info || {})) if (v) info[k] = v;
+  for (const [k, v] of Object.entries(older.info || {})) if (!info[k] && v) info[k] = v;
+  const merged = {
+    ...older, ...newer, info, status,
+    customerUserId: newer.customerUserId || older.customerUserId || null,
+    emergency: Boolean(a.emergency || b.emergency),
+    infoConfirmed: Boolean(a.infoConfirmed || b.infoConfirmed),
+    maintenanceOptOut: Boolean(a.maintenanceOptOut || b.maintenanceOptOut),
+    photoOwnerNotified: Boolean(a.photoOwnerNotified || b.photoOwnerNotified),
+    humanHandoff: status === "待處理" ? Boolean(a.humanHandoff || b.humanHandoff) : false,
+    awaitingCorrection: Boolean(a.awaitingCorrection || b.awaitingCorrection) && !mergedInfoConfirmed(a, b),
+    messages: mergeMessageLists(a.messages, b.messages),
+    photoCount: Math.max(a.photoCount || 0, b.photoCount || 0),
+    remindCount: Math.max(a.remindCount || 0, b.remindCount || 0),
+    remindFailures: Math.min(a.remindFailures || 0, b.remindFailures || 0),
+    createdAt: Math.min(a.createdAt || Infinity, b.createdAt || Infinity),
+    updatedAt: Math.max(a.updatedAt || 0, b.updatedAt || 0),
+    completeAt: [a.completeAt, b.completeAt].filter(Boolean).sort((x, y) => x - y)[0] || null,
+    completionNotifiedAt: a.completionNotifiedAt || b.completionNotifiedAt || null,
+    satisfaction: newer.satisfaction || older.satisfaction || "",
+    history: mergeHistoryLists(a.history, b.history),
+  };
+  if (!Number.isFinite(merged.createdAt)) merged.createdAt = newer.createdAt || older.createdAt || null;
+  merged.missing = fixflowMissing(info, merged.category || "");
+  merged.summary = fixflowRuleSummary(merged);
+  return merged;
+}
+
 export function fixflowOwnerText({ leadId, isNew, category, urgency, emergency, info, missing, text }) {
   const head = emergency ? "🚨【FixFlow 緊急案件】" : isNew ? "🔔【FixFlow 新案件】" : "✅【FixFlow 資料齊全】";
   const lines = [
@@ -576,9 +710,9 @@ export function isButlerCommand(text) {
 // 只在補充訊息且無 open 時呼叫，KV list 成本可接受。
 export async function findRecentFixflowCase(env, userId) {
   try {
-    const listed = await env.QUEUE.list();
+    const listedNames = await listKvKeys(env);
     let best = null;
-    for (const { name } of listed.keys) {
+    for (const name of listedNames) {
       if (isInternalKey(name)) continue;
       const raw = await env.QUEUE.get(name).catch(() => null);
       if (!raw) continue;
@@ -589,9 +723,9 @@ export async function findRecentFixflowCase(env, userId) {
     }
     if (!best) {
       // 佇列紀錄可能已被 cron 同步 ack，改從案件索引找該客戶最近未結案件
-      const idx = await env.QUEUE.list({ prefix: "fixflow:case:" }).catch(() => ({ keys: [] }));
+      const idxNames = await listKvKeys(env, { prefix: "fixflow:case:" }).catch(() => []);
       let bestCase = null;
-      for (const { name } of idx.keys || []) {
+      for (const name of idxNames) {
         const raw = await env.QUEUE.get(name).catch(() => null);
         if (!raw) continue;
         let c; try { c = JSON.parse(raw); } catch { continue; }
@@ -604,7 +738,9 @@ export async function findRecentFixflowCase(env, userId) {
         info: bestCase.info || {}, messages: bestCase.messages || [],
         photos: [], category: bestCase.category, urgency: bestCase.urgency,
         emergency: bestCase.emergency, status: bestCase.status,
-        completeAt: bestCase.completeAt || null, photoOwnerNotified: false,
+        completeAt: bestCase.completeAt || null, photoOwnerNotified: Boolean(bestCase.photoOwnerNotified),
+        humanHandoff: Boolean(bestCase.humanHandoff), infoConfirmed: Boolean(bestCase.infoConfirmed),
+        awaitingCorrection: Boolean(bestCase.awaitingCorrection),
       };
     }
     const ff = best.fixflow;
@@ -655,20 +791,31 @@ export function taipeiParts(ts) {
 }
 
 // 逾時判斷（純函數供測試）：只有待處理、且（緊急已建案或資料已齊全）才提醒
+export function fixflowReminderConfig() {
+  const r = SHOP_CONFIG.reminders || {};
+  const num = (v, d) => Number.isFinite(v) && v >= 0 ? v : d;
+  return {
+    afterMs: num(r.afterMinutes, 30) * 60000,
+    emergencyMs: num(r.emergencyMinutes, 10) * 60000,
+    max: Math.max(0, Math.floor(num(r.max, FIXFLOW_REMIND_MAX))),
+    secondGapMs: num(r.secondGapMinutes, 120) * 60000,
+  };
+}
 export function fixflowReminderDue(caseInfo, now) {
   if (!caseInfo || caseInfo.status !== "待處理") return false;
+  const cfg = fixflowReminderConfig();
   const count = caseInfo.remindCount || 0;
-  if (count >= FIXFLOW_REMIND_MAX) return false;
+  if (count >= cfg.max) return false;
   if ((caseInfo.remindFailures || 0) >= 3) return false; // 投遞一直失敗不無限重試燒額度
   const base = caseInfo.emergency
     ? (caseInfo.createdAt || caseInfo.completeAt || 0)
     : (caseInfo.completeAt || 0);
   if (!base) return false;
   if (count === 0) {
-    const after = caseInfo.emergency ? FIXFLOW_REMIND_EMERGENCY_MS : FIXFLOW_REMIND_AFTER_MS;
+    const after = caseInfo.emergency ? cfg.emergencyMs : cfg.afterMs;
     return now - base >= after;
   }
-  return now - (caseInfo.lastRemindAt || base) >= FIXFLOW_REMIND_SECOND_GAP_MS;
+  return now - (caseInfo.lastRemindAt || base) >= cfg.secondGapMs;
 }
 
 export function fixflowUnhandled(cases) {
@@ -930,7 +1077,7 @@ export function fixflowCompletionCard({ leadId, category = "", info = {}, shopPh
   if (cond) body.push(flexRow("處理狀況", cond));
   if (info.company || info.contactName) body.push(flexRow(info.company ? "公司/門市" : "聯絡人", info.company || info.contactName));
   body.push({ type: "text", wrap: true, size: "md", color: "#5A6B76", margin: "lg",
-    text: "門用起來有任何問題，直接傳訊息或打給店家，我們再幫你看。" });
+    text: fixflowFeature("completionReport").text || `${SHOP_CONFIG.productName}用起來有任何問題，直接傳訊息或打給店家，我們再幫你看。` });
   const footerButtons = [];
   if (fixflowFeatureOn("satisfaction")) {
     body.push({ type: "text", text: "這次服務你覺得如何？點一下就好 👇",
@@ -949,7 +1096,7 @@ export function fixflowCompletionCard({ leadId, category = "", info = {}, shopPh
   }
   return {
     type: "flex",
-    altText: truncateText(`✅ 完工回報（案件編號 ${leadId}）：${category || "服務"}已完成，謝謝你的耐心等待。門有任何問題直接傳訊息或打給店家。`, 400),
+    altText: truncateText(`✅ 完工回報（案件編號 ${leadId}）：${category || "服務"}已完成，謝謝你的耐心等待。${SHOP_CONFIG.productName}有任何問題直接傳訊息或打給店家。`, 400),
     contents: {
       type: "bubble", size: "mega",
       header: { type: "box", layout: "vertical", backgroundColor: FIXFLOW_COLORS.inkGreen, paddingAll: "16px", contents: [
@@ -967,7 +1114,7 @@ export function fixflowCompletionCard({ leadId, category = "", info = {}, shopPh
 // 保養提醒卡：完工後依設定天數推播 1 則，一鍵登記保養或拒絕不再提醒
 export function fixflowMaintenanceCard({ leadId, info = {}, days = 180 }) {
   const name = info.company || info.contactName || "";
-  const text = `🧰 保養提醒：${name ? name + "，" : ""}上次${SHOP_CONFIG.productName}處理到現在約 ${days} 天了，建議安排定期保養，感應和軌道先檢查，比較不會突然卡住。要我幫你登記保養嗎？`;
+  const text = fixflowFeature("maintenanceReminder").text || `🧰 保養提醒：${name ? name + "，" : ""}上次${SHOP_CONFIG.productName}處理到現在約 ${days} 天了，建議安排定期保養，先檢查一次，比較不會突然出狀況。要我幫你登記保養嗎？`;
   return {
     type: "flex",
     altText: truncateText(text, 400),
@@ -1921,6 +2068,8 @@ export const FIXFLOW_TROUBLESHOOT_IMAGE_B64 = [
   "QmCC",
 ].join("");
 export function fixflowTroubleshootMessages(origin, shopPhone = "") {
+  const imgIndustry = SHOP_CONFIG.troubleshoot && SHOP_CONFIG.troubleshoot.imageIndustry;
+  if (!imgIndustry || imgIndustry !== SHOP_CONFIG.industry) return [fixflowTroubleshootCard(shopPhone)];
   const imageUrl = `${String(origin || "").replace(/\/$/, "")}/fixflow/troubleshoot.png`;
   return [
     { type: "image", originalContentUrl: imageUrl, previewImageUrl: imageUrl },
@@ -1933,13 +2082,14 @@ export function fixflowTroubleshootMessages(origin, shopPhone = "") {
 // 佇列還沒寫就中斷＝案件整筆消失，LINE 重送又被去重擋掉。
 export const LINE_API_TIMEOUT_MS = 4000;
 
-export async function lineApi(fetchImpl, env, url, payload) {
+export async function lineApi(fetchImpl, env, url, payload, opts = {}) {
   const timeoutMs = Number(env.LINE_API_TIMEOUT_MS) || LINE_API_TIMEOUT_MS;
   let timer;
   try {
     const fetchPromise = Promise.resolve(fetchImpl(url, {
       method: "POST",
-      headers: { "Content-Type": "application/json", Authorization: `Bearer ${env.LINE_CHANNEL_ACCESS_TOKEN}` },
+      headers: { "Content-Type": "application/json", Authorization: `Bearer ${env.LINE_CHANNEL_ACCESS_TOKEN}`,
+        ...(opts.retryKey ? { "X-Line-Retry-Key": opts.retryKey } : {}) },
       body: JSON.stringify(payload),
     }));
     const timeoutPromise = new Promise((resolve) => {
@@ -1961,17 +2111,18 @@ export async function lineApi(fetchImpl, env, url, payload) {
 
 async function sendPushMessagesDetailed(fetchImpl, env, to, messages, fallbackText = "") {
   if (!to || !env.LINE_CHANNEL_ACCESS_TOKEN) return { ok: false, status: 0, error: "no recipient/token", attempts: 0 };
-  let result = await lineApi(fetchImpl, env, LINE_PUSH_URL, { to, messages });
+  const retryKey = crypto.randomUUID();
+  let result = await lineApi(fetchImpl, env, LINE_PUSH_URL, { to, messages }, { retryKey });
   let attempts = 1;
   // Flex 格式被拒（400）退純文字重送，不讓通知消失
   if (!result.ok && result.status === 400 && fallbackText && messages[0] && messages[0].type === "flex") {
-    result = await lineApi(fetchImpl, env, LINE_PUSH_URL, { to, messages: [{ type: "text", text: fallbackText }] });
+    result = await lineApi(fetchImpl, env, LINE_PUSH_URL, { to, messages: [{ type: "text", text: fallbackText }] }, { retryKey: crypto.randomUUID() });
     attempts = 2;
     return { ...result, attempts };
   }
   // 5xx/網路/逾時重試一次；4xx 是請求本身問題，重試無用
   if (!result.ok && (result.status === 0 || result.status >= 500)) {
-    result = await lineApi(fetchImpl, env, LINE_PUSH_URL, { to, messages });
+    result = await lineApi(fetchImpl, env, LINE_PUSH_URL, { to, messages }, { retryKey });
     attempts = 2;
   }
   return { ...result, attempts };
@@ -2039,6 +2190,8 @@ export async function deliverFixflow(fetchImpl, env, { recordKey, record, replyT
   let ownerResult = { ok: false, status: 0, error: ff.ownerNotified ? "already-notified" : "not-notified", attempts: 0 };
   let fallbackResult = { ok: false, status: 0, error: "not-needed", attempts: 0 };
   let thrown = "";
+  const deliveredOwnerTos = new Set(ff.ownerDeliveredTargets || []);
+  let failedOwnerTargetsOuter = [];
   try {
     const customerCard = fixflowCustomerCard({
       leadId: ff.leadId, isNew: ff.isNew, category: ff.category, urgency: ff.urgency,
@@ -2088,6 +2241,8 @@ export async function deliverFixflow(fetchImpl, env, { recordKey, record, replyT
         target: t, result: await sendPushMessagesDetailed(fetchImpl, env, t.to, [ownerCard], ownerText),
       })));
       failedOwnerTargets = results.filter((x) => !x.result.ok).map((x) => x.target);
+      failedOwnerTargetsOuter = failedOwnerTargets;
+      for (const x of results) if (x.result.ok) deliveredOwnerTos.add(x.target.to);
       const attempts = results.reduce((n, x) => n + (x.result.attempts || 0), 0);
       const firstBad = results.find((x) => !x.result.ok);
       return firstBad
@@ -2102,7 +2257,10 @@ export async function deliverFixflow(fetchImpl, env, { recordKey, record, replyT
       const surl = sheetUrl !== undefined ? sheetUrl
         : (await env.QUEUE.get(FIXFLOW_CASES_URL_KEY).catch(() => null)) || await env.QUEUE.get(FIXFLOW_SHEET_URL_KEY).catch(() => null);
       if (!targets.length) return { ok: false, status: 0, error: "no-owner-set", attempts: 0 };
-      return pushOwnerCard(targets, surl);
+      // 部分成功只補失敗目標（事故：redeliver 重推已成功目標重複扣額度）
+      const pending = targets.filter((t) => !deliveredOwnerTos.has(t.to));
+      if (!pending.length) return { ok: true, status: 200, error: "already-delivered-targets", attempts: 0 };
+      return pushOwnerCard(pending, surl);
     })();
     [replyResult, ownerResult] = await Promise.all([customerPromise, ownerPromise]);
     // 第一次投遞失敗不要等 poller 45 秒補送（2026-12-28 FF-009 體感卡 1 分鐘）：
@@ -2145,6 +2303,8 @@ export async function deliverFixflow(fetchImpl, env, { recordKey, record, replyT
         ...ff,
         replyDelivered: customerOk,
         ownerNotified: ownerOk,
+        ownerDeliveredTargets: [...deliveredOwnerTos],
+        ownerFailedTargets: failedOwnerTargetsOuter.map((t) => t.to),
         delivery: customerOk && (!shouldNotifyOwner || ownerOk) ? "delivered" : "failed",
         ...(redeliver ? {
           redeliverAttempts: (ff.redeliverAttempts || 0) + 1,
@@ -2212,16 +2372,22 @@ export function mergeFixflowCaseRecord(existing, record, now = Date.now()) {
   const leadId = ff.leadId || (existing && existing.leadId);
   if (!leadId) return null;
   const prev = existing || {};
+  // 舊快照（messages 較短）不覆寫新資訊，只 OR 旗標/推進狀態（不復活）
+  const stale = Boolean(prev.messages && ff.allMessages && ff.allMessages.length < prev.messages.length);
   const info = { ...(prev.info || {}) };
   for (const k of ["company", "contactName", "area", "address", "phone", "preferredTime", "doorType", "symptom"]) {
     const v = ff[k] !== undefined ? ff[k] : (ff.info && ff.info[k]);
-    if (v) info[k] = v;
+    if (v && (!stale || !info[k])) info[k] = v;
   }
-  const missing = ff.missing !== undefined ? ff.missing : fixflowMissing(info, ff.category || prev.category || "");
-  const status = ff.status || prev.status || "待處理";
-  const messages = ff.allMessages && ff.allMessages.length
-    ? ff.allMessages
-    : (prev.messages || []);
+  const category = stale && prev.category ? prev.category
+    : (ff.emergency ? (ff.category || prev.category) : (ff.category || prev.category || SHOP_CONFIG.defaultCategory));
+  const recomputedMissing = fixflowMissing(info, category);
+  // missing 只進不退：取 prev/ff/重算中最完整者（舊同步不把齊全洗回缺項）
+  const missing = [prev.missing, ff.missing, recomputedMissing]
+    .filter(Array.isArray)
+    .sort((a, b) => a.length - b.length)[0] || recomputedMissing;
+  const status = fixflowAdvanceStatus(prev.status, ff.status || prev.status || "待處理");
+  const messages = mergeMessageLists(prev.messages, ff.allMessages);
   const history = Array.isArray(prev.history) ? [...prev.history] : [];
   const eventLabel = ff.eventLabel
     || (record.type === "fixflow_photo" ? `客戶傳照片（共 ${ff.photoCount || 0} 張）`
@@ -2234,33 +2400,49 @@ export function mergeFixflowCaseRecord(existing, record, now = Date.now()) {
   const merged = {
     ...prev,
     leadId,
-    customerUserId: record.userId && record.type !== "fixflow_status"
-      ? record.userId : (ff.customerUserId || prev.customerUserId || null),
+    customerUserId: prev.customerUserId || ff.customerUserId
+      || (record.type !== "fixflow_status" ? record.userId : null) || null,
     status,
-    category: ff.category || prev.category || "自動門維修",
-    urgency: ff.urgency || prev.urgency || "medium",
+    category,
+    urgency: (ff.urgency === "high" || prev.urgency === "high") ? "high" : (ff.urgency || prev.urgency || "medium"),
     emergency: Boolean(ff.emergency || prev.emergency),
     info,
     missing,
     messages,
     photoCount: Math.max(ff.photoCount || 0, prev.photoCount || 0),
-    createdAt: ff.createdAt || prev.createdAt || record.timestamp || now,
-    updatedAt: now,
+    createdAt: prev.createdAt || ff.createdAt || record.timestamp || now,
+    updatedAt: Math.max(now, prev.updatedAt || 0),
     completeAt: missing.length === 0
       ? (prev.completeAt || record.timestamp || now)
       : (prev.completeAt || null),
-    remindCount: prev.remindCount || 0,
+    remindCount: Math.max(prev.remindCount || 0, ff.remindCount || 0),
     lastRemindAt: prev.lastRemindAt || null,
     remindFailures: prev.remindFailures || 0,
     emailedStages: prev.emailedStages || [],
     history: history.slice(-30),
+    // 旗標 OR 合併（不復活也不被舊紀錄清掉）；真人旗標在已聯絡後清掉
+    infoConfirmed: Boolean(prev.infoConfirmed || ff.infoConfirmed),
+    maintenanceOptOut: Boolean(prev.maintenanceOptOut || ff.maintenanceOptOut),
+    photoOwnerNotified: Boolean(prev.photoOwnerNotified || ff.photoOwnerNotified),
+    humanHandoff: status === "待處理"
+      ? Boolean(prev.humanHandoff || ff.humanHandoff) && ff.humanHandoff !== false
+      : false,
   };
-  // 助理回覆六項狀態欄位：ff 有給就覆蓋（含 false），沒給保留舊值
-  for (const k of ["humanHandoff", "humanRequestedAt", "infoConfirmed", "confirmedAt",
-    "awaitingCorrection", "satisfaction", "satisfactionAt", "completionNotifiedAt",
-    "contactedAt", "doneAt", "maintenanceDueAt", "maintenanceRemindedAt",
-    "maintenanceOptOut", "maintenanceBookedLeadId"]) {
-    if (ff[k] !== undefined) merged[k] = ff[k];
+  for (const k of ["humanRequestedAt", "confirmedAt", "correctionAt", "satisfaction",
+    "satisfactionAt", "completionNotifiedAt", "contactedAt", "doneAt",
+    "maintenanceDueAt", "maintenanceRemindedAt", "maintenanceBookedLeadId",
+    "cancelledAt", "humanCooldownAt"]) {
+    if (ff[k] !== undefined && ff[k] !== null && ff[k] !== "") merged[k] = ff[k];
+    else if (prev[k] !== undefined) merged[k] = prev[k];
+  }
+  // awaitingCorrection：有較新的確認時間就清掉，否則 OR
+  const confAt = Math.max(prev.confirmedAt || 0, ff.confirmedAt || 0);
+  const corrAt = Math.max(prev.correctionAt || 0, ff.correctionAt || 0);
+  merged.awaitingCorrection = Boolean(prev.awaitingCorrection || ff.awaitingCorrection)
+    && !(confAt > 0 && confAt >= corrAt && merged.infoConfirmed && ff.awaitingCorrection === false);
+  if (ff.awaitingCorrection === true && corrAt >= confAt) {
+    merged.awaitingCorrection = true;
+    if (!stale) merged.infoConfirmed = false; // 客人明說要修改，確認失效
   }
   merged.summary = fixflowRuleSummary(merged);
   merged.summarySource = "rule";
@@ -2305,8 +2487,8 @@ export async function loadFixflowCases(env) {
   // D1 與 KV 合併（同 leadId 以 D1 為準）：D1 上線前的舊案件在 KV，
   // 只讀 D1 會漏舊案；KV 索引也持續同步，兩邊互為備援。
   const byId = new Map();
-  const listed = await env.QUEUE.list({ prefix: "fixflow:case:" }).catch(() => ({ keys: [] }));
-  for (const { name } of listed.keys || []) {
+  const listedNames = await listKvKeys(env, { prefix: "fixflow:case:" }).catch(() => []);
+  for (const name of listedNames) {
     if (!name.startsWith("fixflow:case:")) continue;
     const raw = await env.QUEUE.get(name).catch(() => null);
     if (!raw) continue;
@@ -2319,7 +2501,11 @@ export async function loadFixflowCases(env) {
         "SELECT data FROM fixflow_cases ORDER BY created_at DESC LIMIT 500",
       ).all();
       for (const r of results || []) {
-        try { const c = JSON.parse(r.data); if (c.leadId) byId.set(c.leadId, c); } catch { /* 跳過 */ }
+        try {
+          const c = JSON.parse(r.data);
+          // D1 舊值不蓋 KV 新值：狀態/旗標/messages 合併（事故：已完成被 D1 洗回）
+          if (c.leadId) byId.set(c.leadId, byId.has(c.leadId) ? mergeFixflowCasePair(byId.get(c.leadId), c) : c);
+        } catch { /* 跳過 */ }
       }
     } catch { /* D1 掛了用 KV */ }
   }
@@ -2348,6 +2534,9 @@ const FIXFLOW_RECORD_KEY_PREFIXES = [
   "fixflow:seen:",
   "fixflow:seq:",
   "fixflow:daily:",
+  "fixflow:pending-location:",
+  "fixflow:human:",
+  "fixflow:maintain-optout:",
 ];
 
 async function listAllKvKeys(env) {
@@ -2386,6 +2575,7 @@ export async function purgeFixflowRecords(env) {
     kvSeen: 0,
     kvSeq: 0,
     kvDaily: 0,
+    kvOtherRecords: 0,
     kvDiag: 0,
     d1Cases: 0,
     pendingFlag: 0,
@@ -2426,10 +2616,13 @@ export async function purgeFixflowRecords(env) {
     ["fixflow:seen:", "kvSeen"],
     ["fixflow:seq:", "kvSeq"],
     ["fixflow:daily:", "kvDaily"],
+    ["fixflow:pending-location:", "kvOtherRecords"],
+    ["fixflow:human:", "kvOtherRecords"],
+    ["fixflow:maintain-optout:", "kvOtherRecords"],
   ];
   for (const name of beforeNames) {
     if (preserved.has(name)) continue;
-    if (name === FIXFLOW_DIAG_KEY) {
+    if (name === FIXFLOW_DIAG_KEY || name === "fixflow:ownerBindCode" || name === "fixflow:ownerBindCodeAttempts") {
       await env.QUEUE.delete(name);
       deleted.kvDiag++;
       continue;
@@ -2520,8 +2713,14 @@ export async function aiPolishSummaryDetailed(fetchImpl, env, caseInfo) {
     if (!m) return { ok: false, errorType: "unparsable_response", httpStatus: res.status, model };
     const parsed = JSON.parse(m[0]);
     if (!parsed.summary) return { ok: false, errorType: "empty_summary", httpStatus: res.status, model };
+    const allowed = new Set([
+      ...(SHOP_CONFIG.categories || []).map((c) => c.name),
+      SHOP_CONFIG.defaultCategory, SHOP_CONFIG.maintenanceCategory,
+      SHOP_CONFIG.emergency && SHOP_CONFIG.emergency.category,
+    ].filter(Boolean));
     return { ok: true, summary: String(parsed.summary).slice(0, 300),
-      category: parsed.category || null, httpStatus: res.status, model };
+      category: allowed.has(parsed.category) ? parsed.category : null,
+      httpStatus: res.status, model };
   } catch (e) {
     const errorType = e && e.message === "ai timeout" ? "timeout" : "network_or_parse_error";
     return { ok: false, errorType, httpStatus: null, model };
@@ -2560,12 +2759,31 @@ export async function sendFixflowEmail(fetchImpl, env, caseInfo, stage) {
 
 // 同步單筆佇列紀錄進案件紀錄；成功且投遞已完成就 ack（刪佇列）。
 // 投遞 pending/failed 的新案只同步紀錄、不 ack，留給 redeliver 補送。
+function fixflowSyncHash(record) {
+  const ff = { ...(record.fixflow || {}) };
+  for (const k of ["delivery", "replyDelivered", "ownerNotified", "ownerDeliveredTargets",
+    "ownerFailedTargets", "redeliverAttempts", "lastRedeliverAt", "syncedAt", "syncHash"]) delete ff[k];
+  const text = JSON.stringify({ type: record.type, userId: record.userId, ff });
+  let h = 0;
+  for (let i = 0; i < text.length; i++) h = ((h << 5) - h + text.charCodeAt(i)) | 0;
+  return String(h);
+}
 export async function syncFixflowRecord(env, fetchImpl, key, record, now = Date.now(), opts = {}) {
   if (!record || !["fixflow", "fixflow_photo", "fixflow_status"].includes(record.type)) {
     return { synced: false, acked: false };
   }
   const leadId = record.fixflow && record.fixflow.leadId;
   if (!leadId) return { synced: false, acked: false };
+  // 已處理標記（事故：cron 每輪重跑 AI 摘要燒額度）：內容未變直接跳過，
+  // 只在投遞完成時 ack。
+  const syncHash = fixflowSyncHash(record);
+  if (record.fixflow.syncHash === syncHash && record.fixflow.syncedAt) {
+    const deliveryDone = opts.ack !== false && (record.type !== "fixflow"
+      || record.fixflow.delivery === "delivered");
+    let acked = false;
+    if (deliveryDone && key) { await env.QUEUE.delete(key).catch(() => {}); acked = true; }
+    return { synced: true, acked, leadId, skipped: "already-synced" };
+  }
   let existing = null;
   try { existing = JSON.parse((await env.QUEUE.get(`fixflow:case:${leadId}`)) || "null"); } catch { existing = null; }
   let merged = mergeFixflowCaseRecord(existing, record, now);
@@ -2582,6 +2800,17 @@ export async function syncFixflowRecord(env, fetchImpl, key, record, now = Date.
     if (sent) merged = { ...merged, emailedStages: [...merged.emailedStages, stage] };
   }
   const stored = await storeFixflowCase(env, merged);
+  // 寫已處理標記回佇列紀錄（未 ack 時下一輪不重跑 AI/寄信）
+  if (key) {
+    const currentRaw = await env.QUEUE.get(key).catch(() => null);
+    if (currentRaw != null) {
+      let current = record;
+      try { current = JSON.parse(currentRaw); } catch { /* 用原紀錄 */ }
+      await env.QUEUE.put(key, JSON.stringify({
+        ...current, fixflow: { ...(current.fixflow || {}), syncedAt: now, syncHash },
+      }), { expirationTtl: QUEUE_TTL_SECONDS }).catch(() => {});
+    }
+  }
   // 即時同步只寫紀錄不 ack（opts.ack=false）：佇列紀錄留給 redeliver 補送
   // 與診斷，cron 同步時才 ack。poller 已改為 FixFlow 不喚醒 agent。
   const deliveryDone = opts.ack !== false && (record.type !== "fixflow"
@@ -2597,7 +2826,7 @@ export async function syncFixflowRecord(env, fetchImpl, key, record, now = Date.
 // cron 同步：掃佇列裡所有 FixFlow 紀錄同步＋ack（一般管家訊息不碰）。
 export async function syncFixflowQueue(env, fetchImpl = fetch, now = Date.now(), listedKeys = null) {
   const result = { synced: 0, acked: 0 };
-  const listed = listedKeys || (await env.QUEUE.list().catch(() => ({ keys: [] }))).keys || [];
+  const listed = listedKeys || (await listKvKeys(env).catch(() => [])).map((name) => ({ name }));
   for (const { name } of listed) {
     if (isInternalKey(name)) continue;
     const raw = await env.QUEUE.get(name).catch(() => null);
@@ -2632,7 +2861,8 @@ function taipeiTimeText(ts) {
 export function fixflowCaseOverdue(c, now = Date.now()) {
   if (!c || c.status !== "待處理") return false;
   const base = c.emergency ? (c.createdAt || 0) : (c.completeAt || c.createdAt || 0);
-  const limit = c.emergency ? FIXFLOW_REMIND_EMERGENCY_MS : FIXFLOW_REMIND_AFTER_MS;
+  const cfg = fixflowReminderConfig();
+  const limit = c.emergency ? cfg.emergencyMs : cfg.afterMs;
   return base > 0 && now - base > limit;
 }
 export function fixflowFilterCases(cases, { status = "", category = "", range = "", q = "", now = Date.now() } = {}) {
@@ -2655,7 +2885,7 @@ export function fixflowFilterCases(cases, { status = "", category = "", range = 
   });
 }
 export function fixflowCasesCsv(cases) {
-  const esc = (v) => `"${String(v ?? "").replace(/"/g, '""')}"`;
+  const esc = (v) => { let t = String(v ?? ""); if (/^[=+\-@\t\r]/.test(t)) t = "'" + t; return `"${t.replace(/"/g, '""')}"`; };
   const rows = [["案件編號", "時間", "分類", "急迫度", "姓名/公司", "電話", "地址", "故障/需求", "方便時間", "狀態", "照片張數", "資訊確認", "滿意度", "真人接手", "摘要"]];
   for (const c of cases) {
     const i = c.info || {};
@@ -2690,8 +2920,8 @@ export function fixflowCasesPage(cases, { status = "", category = "", range = ""
   const chip = (label, key, value) =>
     `<a class="chip${({ status, category, range, view })[key] === value ? " on" : ""}" href="${escapeHtml(qs({ [key]: value }))}">${label}</a>`;
   const categories = [...new Set(cases.map((c) => c.category).filter(Boolean))];
-  const statusColor = { "待處理": "#A85B2A", "已聯絡": "#2F4858", "已完成": "#2E6B5E", "已關閉": "#8A99A3" };
-  const statusForm = (c) => c.status === "已完成" ? "" :
+  const statusColor = { "待處理": "#A85B2A", "已聯絡": "#2F4858", "已完成": "#2E6B5E", "已關閉": "#8A99A3", "已取消": "#8A99A3" };
+  const statusForm = (c) => (c.status === "已完成" && c.completionNotifiedAt) || c.status === "已關閉" || c.status === "已取消" ? "" :
     `<form class="stform" method="post" action="/fixflow/cases/status?key=${encodeURIComponent(token)}">
       <input type="hidden" name="leadId" value="${escapeHtml(c.leadId)}">
       ${c.status === "待處理" ? `<button name="status" value="已聯絡">✅ 已聯絡</button>` : ""}
@@ -2802,14 +3032,24 @@ ${view ? `<input type="hidden" name="view" value="${escapeHtml(view)}">` : ""}
 // ---------- FixFlow 逾時提醒＋每日彙總（cron 每 5 分鐘） ----------
 // 純腳本掃 KV 案件索引，不喚醒 AI。KV 成本：list 288/日（免費 1,000/日，
 // 加上 poller full 自我修復約 288/日仍在額度內），案件 get 只在有索引時。
+export function fixflowInContactHours(now = Date.now()) {
+  const cfg = fixflowFeature("contactHours");
+  if (cfg.enabled === false) return true;
+  const openHour = Number.isFinite(cfg.openHour) ? cfg.openHour : 9;
+  const closeHour = Number.isFinite(cfg.closeHour) ? cfg.closeHour : 18;
+  const closed = Array.isArray(cfg.closedWeekdays) ? cfg.closedWeekdays : [0];
+  const tp = new Date(now + 8 * 3600e3);
+  return !closed.includes(tp.getUTCDay()) && tp.getUTCHours() >= openHour && tp.getUTCHours() < closeHour;
+}
 export async function handleScheduled(env, fetchImpl = fetch, now = Date.now(), opts = {}) {
   const result = { checked: 0, reminded: [], dailySent: false, unhandled: 0, dryRun: Boolean(opts.dryRun),
     maintenanceReminded: [], maintenanceDue: [] };
   // 後台獨立化：cron 先把佇列 FixFlow 紀錄同步進案件紀錄並 ack（不靠 Muse），
   // 再掃案件索引做逾時提醒/每日彙總。一次 list 全用，省 KV list 額度。
-  const allListed = await env.QUEUE.list().catch(() => ({ keys: [] }));
+  const allNames = await listKvKeys(env).catch(() => []);
+  const allListed = { keys: allNames.map((name) => ({ name })) };
   if (!opts.dryRun) {
-    result.sync = await syncFixflowQueue(env, fetchImpl, now, allListed.keys || [])
+    result.sync = await syncFixflowQueue(env, fetchImpl, now, allListed.keys)
       .catch(() => ({ synced: 0, acked: 0 }));
   }
   const [ownerConfig, sheetUrlRaw, casesUrlRaw] = await Promise.all([
@@ -2834,14 +3074,16 @@ export async function handleScheduled(env, fetchImpl = fetch, now = Date.now(), 
   // fixflow:maintain:<leadId> 索引去重；客人拒絕後不再提醒；
   // 只在營業時間推（forceMaintenance 可略過，給驗證用）。
   if (fixflowFeatureOn("maintenanceReminder")) {
-    const tpNow = taipeiParts(now);
-    const inHours = tpNow.hour >= 9 && tpNow.hour < 18;
+    const inHours = fixflowInContactHours(now);
     for (const { name } of allListed.keys || []) {
       if (!name.startsWith("fixflow:maintain:")) continue;
       const raw = await env.QUEUE.get(name).catch(() => null);
       if (!raw) continue;
       let m; try { m = JSON.parse(raw); } catch { continue; }
       if (!m || !m.leadId || !m.customerUserId || m.optOut || m.remindedAt || m.bookedLeadId) continue;
+      // 全域拒絕（per-user）：之後所有案件都不再排/推保養
+      const globalOptOut = await env.QUEUE.get(`fixflow:maintain-optout:${m.customerUserId}`).catch(() => null);
+      if (globalOptOut) continue;
       if ((m.failures || 0) >= 3) continue;
       if ((m.dueAt || 0) > now) continue;
       result.maintenanceDue.push(m.leadId);
@@ -2879,13 +3121,23 @@ export async function handleScheduled(env, fetchImpl = fetch, now = Date.now(), 
       photoCount: caseInfo.photoCount || 0, sheetUrl: sheetUrl || "",
       titleOverride: `⏰ 還沒聯絡（第 ${nth} 次提醒）`, altTextOverride: altText,
     });
-    const pushResults = await Promise.all(resolveOwnerTargets({ ...ownerConfig, stage: "reminder" }).map((t) => sendPushMessagesDetailed(fetchImpl, env, t.to, [card], altText)));
-    const pushResult = pushResults.every((r) => r.ok)
+    const allTargets = resolveOwnerTargets({ ...ownerConfig, stage: "reminder" });
+    const prevDelivered = (caseInfo.remindDelivered && caseInfo.remindDelivered.nth === nth)
+      ? (caseInfo.remindDelivered.targets || []) : [];
+    const pendingTargets = allTargets.filter((t) => !prevDelivered.includes(t.to));
+    const pushPairs = await Promise.all(pendingTargets.map(async (t) => ({
+      target: t, result: await sendPushMessagesDetailed(fetchImpl, env, t.to, [card], altText),
+    })));
+    const pushResults = pushPairs.map((x) => x.result);
+    const deliveredNow = [...prevDelivered, ...pushPairs.filter((x) => x.result.ok).map((x) => x.target.to)];
+    const allDelivered = allTargets.every((t) => deliveredNow.includes(t.to));
+    const pushResult = allDelivered
       ? { ok: true, status: 200, error: "", attempts: pushResults.reduce((n, r) => n + (r.attempts || 0), 0) }
       : { ...(pushResults.find((r) => !r.ok) || {}), attempts: pushResults.reduce((n, r) => n + (r.attempts || 0), 0) };
     const updated = pushResult.ok
-      ? { ...caseInfo, remindCount: nth, lastRemindAt: now, remindFailures: 0 }
-      : { ...caseInfo, remindFailures: (caseInfo.remindFailures || 0) + 1 };
+      ? { ...caseInfo, remindCount: nth, lastRemindAt: now, remindFailures: 0, remindDelivered: null }
+      : { ...caseInfo, remindFailures: (caseInfo.remindFailures || 0) + 1,
+          remindDelivered: { nth, targets: deliveredNow } };
     await env.QUEUE.put(`fixflow:case:${caseInfo.leadId}`, JSON.stringify(updated), {
       expirationTtl: FIXFLOW_CASE_TTL_SECONDS,
     }).catch(() => {});
@@ -2899,24 +3151,41 @@ export async function handleScheduled(env, fetchImpl = fetch, now = Date.now(), 
   // 每日彙總：台北 9:00–9:59 視窗內推一次（cron 漏跑一輪還補得到），
   // fixflow:daily:<日期> 去重；無未處理不推（但記已檢查，不重複掃推）。
   const tp = taipeiParts(now);
-  const inWindow = tp.hour === 9;
+  const inWindow = tp.hour === FIXFLOW_MODULE.dailySummaryHourTaipei;
   if ((inWindow || opts.forceDaily) && !opts.dryRun) {
     const dailyKey = `fixflow:daily:${tp.stamp}`;
-    const already = opts.forceDaily ? null : await env.QUEUE.get(dailyKey).catch(() => null);
-    if (!already) {
-      await env.QUEUE.put(dailyKey, String(now), { expirationTtl: 2 * QUEUE_TTL_SECONDS }).catch(() => {});
+    let dailyState = null;
+    if (!opts.forceDaily) {
+      const raw = await env.QUEUE.get(dailyKey).catch(() => null);
+      if (raw) { try { dailyState = JSON.parse(raw); } catch { dailyState = { done: true }; } }
+    }
+    if (!dailyState || !dailyState.done) {
       if (unhandled.length > 0) {
         const text = fixflowDailySummaryText(unhandled, sheetUrl || "");
-        const dailyResults = await Promise.all(resolveOwnerTargets({ ...ownerConfig, stage: "daily" }).map((t) => sendPushDetailed(fetchImpl, env, t.to, text)));
-        const pushResult = dailyResults.every((r) => r.ok)
+        const allTargets = resolveOwnerTargets({ ...ownerConfig, stage: "daily" });
+        const prevDelivered = (dailyState && dailyState.sentTargets) || [];
+        const pendingTargets = allTargets.filter((t) => !prevDelivered.includes(t.to));
+        const dailyPairs = await Promise.all(pendingTargets.map(async (t) => ({
+          target: t, result: await sendPushDetailed(fetchImpl, env, t.to, text),
+        })));
+        const dailyResults = dailyPairs.map((x) => x.result);
+        const sentTargets = [...prevDelivered, ...dailyPairs.filter((x) => x.result.ok).map((x) => x.target.to)];
+        const allDelivered = allTargets.every((t) => sentTargets.includes(t.to));
+        const pushResult = allDelivered
           ? { ok: true, status: 200, error: "", attempts: dailyResults.reduce((n, r) => n + (r.attempts || 0), 0) }
           : { ...(dailyResults.find((r) => !r.ok) || {}), attempts: dailyResults.reduce((n, r) => n + (r.attempts || 0), 0) };
         result.dailySent = pushResult.ok;
-        if (!pushResult.ok) await env.QUEUE.delete(dailyKey).catch(() => {}); // 失敗刪去重，視窗內下一輪重試
+        // 部分失敗只記已送目標，下一輪只補失敗的（不刪去重重推全部）
+        await env.QUEUE.put(dailyKey, JSON.stringify({
+          done: allDelivered, sentTargets, at: now,
+        }), { expirationTtl: 2 * QUEUE_TTL_SECONDS }).catch(() => {});
         await appendDiag(env, {
           ts: new Date(now).toISOString(), dailySummary: unhandled.length,
           ownerPush: { ok: pushResult.ok, status: pushResult.status, error: pushResult.error, attempts: pushResult.attempts },
         });
+      } else {
+        await env.QUEUE.put(dailyKey, JSON.stringify({ done: true, sentTargets: [], at: now }),
+          { expirationTtl: 2 * QUEUE_TTL_SECONDS }).catch(() => {});
       }
     }
   } else if (opts.dryRun && (inWindow || opts.forceDaily)) {
@@ -3168,7 +3437,12 @@ export async function updateFixflowCaseFlags(env, leadId, patch, customerUserId 
   try { caseInfo = JSON.parse((await env.QUEUE.get(`fixflow:case:${leadId}`)) || "null"); } catch { caseInfo = null; }
   const uid = customerUserId || (caseInfo && caseInfo.customerUserId) || null;
   if (caseInfo) {
-    caseInfo = { ...caseInfo, ...patch, updatedAt: Date.now() };
+    const safePatch = { ...patch };
+    if (safePatch.status
+        && fixflowStatusRank(safePatch.status) < fixflowStatusRank(caseInfo.status)) {
+      delete safePatch.status;
+    }
+    caseInfo = { ...caseInfo, ...safePatch, updatedAt: Date.now() };
     await env.QUEUE.put(`fixflow:case:${leadId}`, JSON.stringify(caseInfo), {
       expirationTtl: FIXFLOW_RECORD_TTL_SECONDS,
     }).catch(() => {});
@@ -3209,6 +3483,9 @@ export async function scheduleFixflowMaintenance(env, caseInfo, doneAt = Date.no
   if (!fixflowFeatureOn("maintenanceReminder")) return null;
   if (!caseInfo || !caseInfo.leadId || !caseInfo.customerUserId) return null;
   if (caseInfo.maintenanceOptOut) return null;
+  const globalOptOut = await env.QUEUE.get(
+    `fixflow:maintain-optout:${caseInfo.customerUserId}`).catch(() => null);
+  if (globalOptOut) return null;
   const days = Number(fixflowFeature("maintenanceReminder").days) || 180;
   const record = {
     leadId: caseInfo.leadId, customerUserId: caseInfo.customerUserId,
@@ -3222,6 +3499,31 @@ export async function scheduleFixflowMaintenance(env, caseInfo, doneAt = Date.no
   return record;
 }
 
+// 綁定碼驗證：錯誤 5 次作廢（事故：6 位數碼可無限猜）
+export async function verifyOwnerBindCode(env, code) {
+  const stored = await env.QUEUE.get(FIXFLOW_OWNER_BIND_CODE_KEY).catch(() => null);
+  if (!stored) return false;
+  if (code && timingSafeEqual(String(code), stored)) {
+    await Promise.all([
+      env.QUEUE.delete(FIXFLOW_OWNER_BIND_CODE_KEY).catch(() => {}),
+      env.QUEUE.delete("fixflow:ownerBindCodeAttempts").catch(() => {}),
+    ]);
+    return true;
+  }
+  const attempts = (parseInt((await env.QUEUE.get("fixflow:ownerBindCodeAttempts")
+    .catch(() => null)) || "0", 10) || 0) + 1;
+  if (attempts >= 5) {
+    await Promise.all([
+      env.QUEUE.delete(FIXFLOW_OWNER_BIND_CODE_KEY).catch(() => {}),
+      env.QUEUE.delete("fixflow:ownerBindCodeAttempts").catch(() => {}),
+    ]);
+  } else {
+    await env.QUEUE.put("fixflow:ownerBindCodeAttempts", String(attempts),
+      { expirationTtl: 600 }).catch(() => {});
+  }
+  return false;
+}
+
 // ---------- 授權 ----------
 function isAuthorized(request, env) {
   const header = request.headers.get("Authorization") || "";
@@ -3232,7 +3534,7 @@ function isAuthorized(request, env) {
 function jsonResponse(obj, status = 200) {
   return new Response(JSON.stringify(obj), {
     status,
-    headers: { "Content-Type": "application/json" },
+    headers: { "Content-Type": "application/json", "Cache-Control": "no-store", "X-Content-Type-Options": "nosniff" },
   });
 }
 
@@ -3271,8 +3573,15 @@ export async function handleRequest(request, env, fetchImpl = fetch, ctx = null)
   // 沒碼不能綁，避免任何客人把通知劫去自己手機。
   if (path === "/fixflow/owner-bind-code" && request.method === "POST") {
     if (!isAuthorized(request, env)) return jsonResponse({ error: "unauthorized" }, 401);
-    const code = String(Math.floor(100000 + Math.random() * 900000));
-    await env.QUEUE.put(FIXFLOW_OWNER_BIND_CODE_KEY, code, { expirationTtl: 600 });
+    const bytes = new Uint8Array(4);
+    let n;
+    do { crypto.getRandomValues(bytes); n = new DataView(bytes.buffer).getUint32(0); }
+    while (n >= 4294000000); // rejection sampling 避免 modulo bias
+    const code = String(100000 + (n % 900000));
+    await Promise.all([
+      env.QUEUE.put(FIXFLOW_OWNER_BIND_CODE_KEY, code, { expirationTtl: 600 }),
+      env.QUEUE.delete("fixflow:ownerBindCodeAttempts").catch(() => {}),
+    ]);
     return jsonResponse({ ok: true, code, expiresInSeconds: 600,
       instruction: "請老闆用自己的 LINE 傳：綁定老闆 " + code });
   }
@@ -3286,7 +3595,7 @@ export async function handleRequest(request, env, fetchImpl = fetch, ctx = null)
       try { body = await request.json(); } catch { return jsonResponse({ error: "invalid json" }, 400); }
       const cfg = body && body.config ? body.config : body;
       if (!cfg || typeof cfg !== "object" || Array.isArray(cfg)) return jsonResponse({ error: "config object is required" }, 400);
-      await env.QUEUE.put(FIXFLOW_SHOP_CONFIG_KEY, JSON.stringify(cfg));
+      await env.QUEUE.put(FIXFLOW_SHOP_CONFIG_KEY, JSON.stringify(stripShopSecrets(cfg)));
       shopConfigLoadedAt = 0;
       await loadShopConfig(env, true);
     }
@@ -3496,11 +3805,13 @@ export async function handleRequest(request, env, fetchImpl = fetch, ctx = null)
     const key = `fixflow:case:${body.case.leadId}`;
     let existing = null;
     try { existing = JSON.parse((await env.QUEUE.get(key)) || "null"); } catch { existing = null; }
-    const merged = {
-      ...(existing || {}), ...body.case,
-      remindCount: (existing && existing.remindCount) || body.case.remindCount || 0,
-      lastRemindAt: (existing && existing.lastRemindAt) || body.case.lastRemindAt || null,
-    };
+    const merged = existing
+      ? { ...mergeFixflowCasePair(existing, { ...body.case, updatedAt: Date.now() }),
+          remindCount: Math.max(existing.remindCount || 0, body.case.remindCount || 0),
+          lastRemindAt: existing.lastRemindAt || body.case.lastRemindAt || null }
+      : { ...body.case,
+          remindCount: body.case.remindCount || 0,
+          lastRemindAt: body.case.lastRemindAt || null };
     await env.QUEUE.put(key, JSON.stringify(merged), { expirationTtl: FIXFLOW_CASE_TTL_SECONDS });
     return jsonResponse({ ok: true, leadId: merged.leadId, status: merged.status || null });
   }
@@ -3517,7 +3828,7 @@ export async function handleRequest(request, env, fetchImpl = fetch, ctx = null)
     let open = null;
     try { open = JSON.parse((await env.QUEUE.get(openKey)) || "null"); } catch { open = null; }
     if (open && open.leadId) {
-      const closedStatus = open.status === "已聯絡" || open.status === "已完成" ? open.status : "已關閉";
+      const closedStatus = ["已聯絡", "已完成", "已取消"].includes(open.status) ? open.status : "已關閉";
       await env.QUEUE.put(`fixflow:last:${body.userId}`, JSON.stringify({
         ...open, status: closedStatus, closedAt: Date.now(),
       }), { expirationTtl: QUEUE_TTL_SECONDS });
@@ -3627,7 +3938,8 @@ export async function handleRequest(request, env, fetchImpl = fetch, ctx = null)
     });
     return new Response(html, { headers: { "Content-Type": "text/html; charset=utf-8", "Cache-Control": "no-store",
         "Referrer-Policy": "no-referrer", "X-Robots-Tag": "noindex, nofollow",
-        "X-Content-Type-Options": "nosniff" } });
+        "X-Content-Type-Options": "nosniff",
+        "Content-Security-Policy": "default-src 'none'; style-src 'unsafe-inline'; img-src data:; form-action 'self'; frame-ancestors 'none'; base-uri 'none'" } });
   }
   // 案件統整 CSV 匯出（token 授權同案件頁，UTF-8 BOM Excel 不亂碼）
   if (path === "/fixflow/cases.csv" && request.method === "GET") {
@@ -3646,7 +3958,7 @@ export async function handleRequest(request, env, fetchImpl = fetch, ctx = null)
       "Content-Type": "text/csv; charset=utf-8",
       "Content-Disposition": 'attachment; filename="fixflow-cases.csv"',
       "Cache-Control": "no-store", "Referrer-Policy": "no-referrer",
-      "X-Robots-Tag": "noindex, nofollow",
+      "X-Robots-Tag": "noindex, nofollow", "X-Content-Type-Options": "nosniff",
     } });
   }
   // 案件統整頁內改狀態（token 授權；只准已聯絡/已完成，同步 D1+KV+open/last）
@@ -3664,6 +3976,10 @@ export async function handleRequest(request, env, fetchImpl = fetch, ctx = null)
     const target = cases.find((c) => c.leadId === leadId);
     if (!target) return new Response("找不到案件", { status: 404 });
     const wasDone = target.status === "已完成";
+    if (fixflowStatusRank(newStatus) < fixflowStatusRank(target.status)) {
+      return new Response("狀態不能降級", { status: 409,
+        headers: { "Content-Type": "text/plain; charset=utf-8", "Cache-Control": "no-store" } });
+    }
     target.status = newStatus;
     target.humanHandoff = false; // 真人已接手/結案，恢復自動流程
     target.updatedAt = Date.now();
@@ -3672,7 +3988,7 @@ export async function handleRequest(request, env, fetchImpl = fetch, ctx = null)
     target.history = [...(target.history || []),
       { at: target.updatedAt, label: `案件統整頁標記${newStatus}` }].slice(-30);
     await storeFixflowCase(env, target);
-    if (newStatus === "已完成" && !wasDone) {
+    if (newStatus === "已完成" && (!wasDone || !target.completionNotifiedAt)) {
       const shopPhone = (await env.QUEUE.get(FIXFLOW_SHOP_PHONE_KEY).catch(() => null)) || SHOP_CONFIG.shop.phone || "";
       const pushResult = await pushFixflowCompletion(fetchImpl, env, target, shopPhone);
       const patch = { humanHandoff: false,
@@ -3775,14 +4091,15 @@ export async function handleRequest(request, env, fetchImpl = fetch, ctx = null)
           && event.source && event.source.type === "user" && event.source.userId
           && /^綁定老闆\s*\d{6}$/.test(String(event.message.text || "").trim())) {
         const code = String(event.message.text).trim().slice(-6);
-        const stored = await env.QUEUE.get(FIXFLOW_OWNER_BIND_CODE_KEY).catch(() => null);
-        if (stored && timingSafeEqual(code, stored)) {
-          await Promise.all([
-            env.QUEUE.put(FIXFLOW_OWNER_KEY, event.source.userId),
-            env.QUEUE.delete(FIXFLOW_OWNER_BIND_CODE_KEY),
-          ]);
+        const oldOwner = await env.QUEUE.get(FIXFLOW_OWNER_KEY).catch(() => null);
+        if (await verifyOwnerBindCode(env, code)) {
+          await env.QUEUE.put(FIXFLOW_OWNER_KEY, event.source.userId);
           await sendReply(fetchImpl, env, event.replyToken,
             "✅ 老闆綁定完成。之後新案件、資料齊全、逾時提醒都會推到你這支手機，點通知卡就能一鍵撥號、導航、標已聯絡。");
+          if (oldOwner && oldOwner !== event.source.userId) {
+            scheduleBackground(sendPush(fetchImpl, env, oldOwner,
+              "⚠️【FixFlow】老闆通知綁定已被新的 LINE 帳號接手，之後案件通知不會再推到這支手機。如果不是你操作的，請立刻聯絡設定人員。"));
+          }
         } else {
           await sendReply(fetchImpl, env, event.replyToken,
             "綁定碼不對或已過期，請跟設定人員拿新的綁定碼再傳一次。");
@@ -3790,31 +4107,95 @@ export async function handleRequest(request, env, fetchImpl = fetch, ctx = null)
         accepted++;
         continue;
       }
-      // 位置訊息：客人分享位置當地址補充（有未結案件才併案）
+      // 影片/語音：引導傳照片或文字說明，不進管家佇列無聲消失
+      if (event && event.type === "message" && event.message
+          && ["video", "audio", "file"].includes(event.message.type)
+          && event.source && event.source.type === "user" && event.source.userId) {
+        await sendReply(fetchImpl, env, event.replyToken,
+          `收到${event.message.type === "audio" ? "語音" : event.message.type === "video" ? "影片" : "檔案"}了，不過我這邊看不到內容 🙏 麻煩改傳照片，或直接打字描述${SHOP_CONFIG.productName}的狀況（例如「門卡住、感應不到」），我馬上幫你登記。`,
+          fixflowQuickReply([]));
+        accepted++;
+        continue;
+      }
+      // 位置訊息：併案補齊寫索引/completeAt/通知老闆；無案存 pending 開案附上
       if (event && event.type === "message" && event.message && event.message.type === "location"
           && event.source && event.source.type === "user" && event.source.userId) {
         const locUserId = event.source.userId;
-        const openRaw = await env.QUEUE.get(`fixflow:open:${locUserId}`).catch(() => null);
-        let open = null; try { open = JSON.parse(openRaw || "null"); } catch {}
+        const [openRaw, lastRaw] = await Promise.all([
+          env.QUEUE.get(`fixflow:open:${locUserId}`).catch(() => null),
+          env.QUEUE.get(`fixflow:last:${locUserId}`).catch(() => null),
+        ]);
+        const parseLoc = (raw) => { try { return JSON.parse(raw || "null"); } catch { return null; } };
+        const open = parseLoc(openRaw);
+        const last = parseLoc(lastRaw);
+        const target = (open && open.leadId) ? open : null;
         const addr = String(event.message.address || event.message.title || "").trim();
-        if (open && open.leadId && addr) {
-          open.info = open.info || {};
+        if (target && addr) {
+          const prevInfo = { ...(target.info || {}) };
+          const prevMissing = fixflowMissing(prevInfo, target.category || "");
+          target.info = { ...prevInfo };
           const ext = extractFixflowInfo(addr);
-          if (ext.address) open.info.address = ext.address;
-          if (ext.area && !open.info.area) open.info.area = ext.area;
-          if (!ext.address) open.info.address = addr.slice(0, 80);
-          open.messages = [...(open.messages || []), `位置：${addr}`].slice(-30);
-          await env.QUEUE.put(`fixflow:open:${locUserId}`, JSON.stringify(open),
-            { expirationTtl: QUEUE_TTL_SECONDS });
-          const missing = fixflowMissing(open.info, open.category);
+          if (ext.address) target.info.address = ext.address;
+          if (ext.area) target.info.area = ext.area;
+          if (!ext.address) target.info.address = addr.slice(0, 80);
+          target.messages = [...(target.messages || []), `位置：${addr}`].slice(-30);
+          const missing = fixflowMissing(target.info, target.category || "");
+          const becameComplete = prevMissing.length > 0 && missing.length === 0;
+          if (becameComplete && !target.completeAt) target.completeAt = event.timestamp || Date.now();
+          await Promise.all([
+            env.QUEUE.put(`fixflow:open:${locUserId}`, JSON.stringify(target),
+              { expirationTtl: QUEUE_TTL_SECONDS }),
+            env.QUEUE.put(`fixflow:last:${locUserId}`, JSON.stringify(target),
+              { expirationTtl: QUEUE_TTL_SECONDS }).catch(() => {}),
+            (async () => {
+              let existing = null;
+              try { existing = JSON.parse((await env.QUEUE.get(`fixflow:case:${target.leadId}`)) || "null"); } catch { existing = null; }
+              const mergedCase = mergeFixflowCaseRecord(existing, {
+                type: "fixflow_status", userId: locUserId, timestamp: event.timestamp || Date.now(),
+                fixflow: { leadId: target.leadId, status: target.status || "待處理",
+                  customerUserId: locUserId, category: target.category,
+                  urgency: target.urgency, emergency: target.emergency,
+                  ...target.info, missing, allMessages: target.messages,
+                  createdAt: target.createdAt, eventLabel: "客戶傳位置補地址" },
+              });
+              if (mergedCase) {
+                if (becameComplete && !mergedCase.completeAt) mergedCase.completeAt = target.completeAt;
+                await storeFixflowCase(env, mergedCase);
+              }
+            })().catch(() => {}),
+          ]);
           await sendReply(fetchImpl, env, event.replyToken,
             missing.length
-              ? `好，位置收到了（${addr}）。還差${missing.join("、")}，直接回我就行。`
-              : `好，位置收到了（${addr}），資料齊了，店家確認後會跟你聯絡。`,
-            fixflowQuickReply(missing));
+              ? `好，位置收到了（${addr}）。還差${fixflowMissingShort(missing).join("、")}，直接回我就行。`
+              : `好，位置收到了（${addr}），資料齊了，${fixflowContactNotice()}。`,
+            fixflowQuickReply(missing, target.leadId));
+          if (becameComplete) {
+            scheduleBackground((async () => {
+              const ownerConfig = await loadOwnerConfig(env);
+              const targets = resolveOwnerTargets({ ...ownerConfig, stage: "complete" });
+              const sheetUrl = (await env.QUEUE.get(FIXFLOW_CASES_URL_KEY).catch(() => null))
+                || (await env.QUEUE.get(FIXFLOW_SHEET_URL_KEY).catch(() => null)) || "";
+              const altText = `✅【FixFlow 資料齊全】案件 ${target.leadId} 客人傳位置補齊地址（${addr}），資料齊全請聯絡客戶。`;
+              const card = fixflowOwnerCard({
+                leadId: target.leadId, isNew: false, category: target.category || SHOP_CONFIG.defaultCategory,
+                urgency: target.urgency || "medium", emergency: Boolean(target.emergency),
+                info: target.info, missing: [], text: altText, sheetUrl,
+                titleOverride: "✅ 資料齊全", altTextOverride: altText,
+              });
+              await Promise.all(targets.map((t) =>
+                sendPushMessagesDetailed(fetchImpl, env, t.to, [card], altText)));
+            })());
+          }
+        } else if (addr) {
+          await env.QUEUE.put(`fixflow:pending-location:${locUserId}`, JSON.stringify({
+            address: addr, info: extractFixflowInfo(addr), at: event.timestamp || Date.now(),
+          }), { expirationTtl: QUEUE_TTL_SECONDS }).catch(() => {});
+          await sendReply(fetchImpl, env, event.replyToken,
+            `位置收到了（${addr}），先幫你留著。先跟我說${SHOP_CONFIG.productName}是什麼狀況，或點下方選單登記，我會把位置附到案件上。`,
+            fixflowQuickReply([]));
         } else {
           await sendReply(fetchImpl, env, event.replyToken,
-            "位置收到了。先跟我說門是什麼狀況（例如門卡住、感應不到），或點下方選單登記，我再把位置附到案件上。",
+            "位置收到了。麻煩再打字補一下地址或描述狀況，我幫你登記。",
             fixflowQuickReply([]));
         }
         accepted++;
@@ -3835,18 +4216,91 @@ export async function handleRequest(request, env, fetchImpl = fetch, ctx = null)
         if (parsed.action === "fixflow_photo") {
           // 客戶點「傳照片」：引導直接傳圖，不進佇列
           await sendReply(fetchImpl, env, event.replyToken,
-            `好，直接把門的照片傳給我就行，我會附到案件 ${parsed.id || ""}，師傅先看照片好判斷。`,
+            `好，直接把${SHOP_CONFIG.productName}的照片傳給我就行，我會附到案件 ${parsed.id || ""}，師傅先看照片好判斷。`,
             fixflowQuickReply([]));
           accepted++;
           continue;
+        }
+        // postback 驗身分（事故：任何人可點已完成/評分/確認改別人案件；
+        // 不存在案件建幽靈案推播）。features 關閉時對應 postback 不生效。
+        const pbFeatureMap = {
+          fixflow_confirm_ok: "infoConfirm", fixflow_confirm_edit: "infoConfirm",
+          fixflow_rate: "satisfaction",
+          fixflow_maintain_book: "maintenanceReminder",
+          fixflow_maintain_optout: "maintenanceReminder",
+        };
+        if (pbFeatureMap[parsed.action] && !fixflowFeatureOn(pbFeatureMap[parsed.action])) {
+          await sendReply(fetchImpl, env, event.replyToken, "這個功能目前沒有開啟，有需要直接傳訊息給我就行 🙏");
+          accepted++;
+          continue;
+        }
+        let pbCase = null;
+        let pbMaintain = null;
+        if (parsed.id) {
+          try { pbCase = JSON.parse((await env.QUEUE.get(`fixflow:case:${parsed.id}`)) || "null"); } catch { pbCase = null; }
+          try { pbMaintain = JSON.parse((await env.QUEUE.get(`fixflow:maintain:${parsed.id}`)) || "null"); } catch { pbMaintain = null; }
+          if (!pbCase && pbSource.userId) {
+            for (const k of [`fixflow:open:${pbSource.userId}`, `fixflow:last:${pbSource.userId}`]) {
+              let o = null;
+              try { o = JSON.parse((await env.QUEUE.get(k)) || "null"); } catch { o = null; }
+              if (o && o.leadId === parsed.id) {
+                pbCase = { leadId: o.leadId, customerUserId: pbSource.userId,
+                  status: o.status || "待處理", info: o.info || {}, category: o.category,
+                  missing: fixflowMissing(o.info || {}, o.category || "") };
+                break;
+              }
+            }
+          }
+        }
+        const ownerActions = ["fixflow_contacted", "fixflow_done"];
+        const customerActions = ["fixflow_confirm_ok", "fixflow_confirm_edit", "fixflow_rate",
+          "fixflow_maintain_book", "fixflow_maintain_optout"];
+        if (ownerActions.includes(parsed.action) || customerActions.includes(parsed.action)) {
+          if (!pbCase && !pbMaintain) {
+            await sendReply(fetchImpl, env, event.replyToken,
+              "找不到這件案件，可能已經結案或連結過期了。有需要直接傳訊息給我，我再幫你看 🙏");
+            accepted++;
+            continue;
+          }
+          if (ownerActions.includes(parsed.action)) {
+            const ownerCfgPb = await loadOwnerConfig(env);
+            const isOwnerPb = Boolean(ownerCfgPb.ownerId && pbSource.userId === ownerCfgPb.ownerId);
+            const isBoundGroupPb = Boolean(ownerCfgPb.groupId && pbSource.type === "group"
+              && pbSource.groupId === ownerCfgPb.groupId);
+            if (!isOwnerPb && !isBoundGroupPb) {
+              await sendReply(fetchImpl, env, event.replyToken,
+                "這個按鈕只有店家老闆或綁定的老闆群組能操作，沒有變更案件狀態。");
+              accepted++;
+              continue;
+            }
+          } else {
+            const recordCustomer = (pbCase && pbCase.customerUserId)
+              || (pbMaintain && pbMaintain.customerUserId) || null;
+            if (!recordCustomer || pbSource.userId !== recordCustomer) {
+              await sendReply(fetchImpl, env, event.replyToken,
+                "這個按鈕只能由案件本人操作，沒有變更任何資料。有問題直接傳訊息給我就行 🙏");
+              accepted++;
+              continue;
+            }
+          }
         }
         // 確認資訊：正確標記已確認；要修改引導補正（下一則補充併案重出成立卡）
         if (parsed.action === "fixflow_confirm_ok" || parsed.action === "fixflow_confirm_edit") {
           const leadId = parsed.id;
           const ok = parsed.action === "fixflow_confirm_ok";
+          if (ok) {
+            const missingNow = fixflowMissing((pbCase && pbCase.info) || {}, (pbCase && pbCase.category) || "");
+            if (missingNow.length) {
+              await sendReply(fetchImpl, env, event.replyToken,
+                `還差${fixflowMissingShort(missingNow).join("、")}，補齊了我再請你確認，先不標記已確認喔。直接回訊息補給我就行。`,
+                fixflowQuickReply(missingNow, leadId));
+              accepted++;
+              continue;
+            }
+          }
           const patch = ok
             ? { infoConfirmed: true, confirmedAt: event.timestamp || Date.now(), awaitingCorrection: false }
-            : { infoConfirmed: false, awaitingCorrection: true };
+            : { infoConfirmed: false, awaitingCorrection: true, correctionAt: event.timestamp || Date.now() };
           const caseInfo = await updateFixflowCaseFlags(env, leadId, patch, pbSource.userId || null);
           const key = `${event.timestamp || Date.now()}-pb-fixflow-${ok ? "confirm-ok" : "confirm-edit"}-${leadId || "noid"}`;
           await env.QUEUE.put(key, JSON.stringify({
@@ -3872,8 +4326,7 @@ export async function handleRequest(request, env, fetchImpl = fetch, ctx = null)
         if (parsed.action === "fixflow_rate") {
           const leadId = parsed.id;
           const value = ["good", "ok", "bad"].includes(parsed.value) ? parsed.value : "";
-          let existing = null;
-          try { existing = JSON.parse((await env.QUEUE.get(`fixflow:case:${leadId}`)) || "null"); } catch { existing = null; }
+          const existing = pbCase;
           accepted++;
           if (!value) {
             await sendReply(fetchImpl, env, event.replyToken, "謝謝你的回覆 🙏");
@@ -3899,7 +4352,7 @@ export async function handleRequest(request, env, fetchImpl = fetch, ctx = null)
           }), { expirationTtl: QUEUE_TTL_SECONDS });
           const replyText = value === "bad"
             ? "很抱歉這次沒做好 🙏 我已經通知店家老闆，他會親自跟你聯絡了解狀況。"
-            : "謝謝你的評分 🙏 之後門有任何狀況，直接傳訊息給我就行。";
+            : `謝謝你的評分 🙏 之後${SHOP_CONFIG.productName}有任何狀況，直接傳訊息給我就行。`;
           const jobs = [sendReply(fetchImpl, env, event.replyToken, replyText)];
           if (value === "bad") {
             jobs.push((async () => {
@@ -3912,7 +4365,7 @@ export async function handleRequest(request, env, fetchImpl = fetch, ctx = null)
                 + `${info.company || info.contactName ? `（${info.company || info.contactName}）` : ""}`
                 + `${info.phone ? `，電話 ${info.phone}` : ""}，請盡快親自聯絡客人了解狀況。`;
               const card = fixflowOwnerCard({
-                leadId, isNew: false, category: caseInfo.category || "自動門維修",
+                leadId, isNew: false, category: caseInfo.category || SHOP_CONFIG.defaultCategory,
                 urgency: "high", emergency: false, info, missing: [],
                 text: altText, titleOverride: "😞 客人評分不滿意", altTextOverride: altText,
                 satisfaction: value,
@@ -3938,24 +4391,32 @@ export async function handleRequest(request, env, fetchImpl = fetch, ctx = null)
           try { m = JSON.parse((await env.QUEUE.get(maintainKey)) || "null"); } catch { m = null; }
           accepted++;
           if (parsed.action === "fixflow_maintain_optout") {
+            if (pbSource.userId) {
+              await env.QUEUE.put(`fixflow:maintain-optout:${pbSource.userId}`,
+                String(event.timestamp || Date.now())).catch(() => {});
+            }
             if (m) await env.QUEUE.put(maintainKey, JSON.stringify({ ...m, optOut: true }), {
               expirationTtl: (Number(fixflowFeature("maintenanceReminder").days) || 180) + 90 > 0
                 ? ((Number(fixflowFeature("maintenanceReminder").days) || 180) + 90) * 86400 : QUEUE_TTL_SECONDS,
             }).catch(() => {});
             await updateFixflowCaseFlags(env, leadId, { maintenanceOptOut: true }, pbSource.userId || null);
             await sendReply(fetchImpl, env, event.replyToken,
-              "好，之後不再傳保養提醒。門有狀況隨時傳訊息給我就行 🙏");
+              `好，之後不再傳保養提醒。${SHOP_CONFIG.productName}有狀況隨時傳訊息給我就行 🙏`);
+            continue;
+          }
+          if (m && m.bookedLeadId) {
+            await sendReply(fetchImpl, env, event.replyToken,
+              `已經幫你登記保養了（案件編號 ${m.bookedLeadId}），不用重複點。補方便聯絡的時間給我就行 🙏`);
             continue;
           }
           // 登記保養：舊案資料帶入新案，只缺方便時間
-          let oldCase = null;
-          try { oldCase = JSON.parse((await env.QUEUE.get(`fixflow:case:${leadId}`)) || "null"); } catch { oldCase = null; }
+          let oldCase = pbCase;
           const baseInfo = (m && m.info) || (oldCase && oldCase.info) || {};
           const stamp = taipeiDateStamp(event.timestamp);
           const seqKey = `fixflow:seq:${stamp}`;
           const seq = (parseInt((await env.QUEUE.get(seqKey).catch(() => null)) || "0", 10) || 0) + 1;
           await env.QUEUE.put(seqKey, String(seq), { expirationTtl: 2 * QUEUE_TTL_SECONDS });
-          const newLeadId = `FF-${stamp}-${String(seq).padStart(3, "0")}`;
+          const newLeadId = fixflowLeadId(stamp, seq);
           const info = { ...baseInfo, preferredTime: "", symptom: "定期保養" };
           const category = SHOP_CONFIG.maintenanceCategory || "保養維護";
           const missing = fixflowMissing(info, category);
@@ -3978,7 +4439,9 @@ export async function handleRequest(request, env, fetchImpl = fetch, ctx = null)
           };
           const recordKey = `${createdAt}-pb-fixflow-maintain-${newLeadId}`;
           await env.QUEUE.put(recordKey, JSON.stringify(record), { expirationTtl: QUEUE_TTL_SECONDS });
-          if (m) await env.QUEUE.put(maintainKey, JSON.stringify({ ...m, bookedLeadId: newLeadId }), {
+          await env.QUEUE.put(maintainKey, JSON.stringify({
+            ...(m || { leadId, customerUserId: pbSource.userId, info: baseInfo }), bookedLeadId: newLeadId,
+          }), {
             expirationTtl: ((Number(fixflowFeature("maintenanceReminder").days) || 180) + 90) * 86400,
           }).catch(() => {});
           const shopPhone = (await env.QUEUE.get(FIXFLOW_SHOP_PHONE_KEY).catch(() => null)) || SHOP_CONFIG.shop.phone || "";
@@ -4019,6 +4482,13 @@ export async function handleRequest(request, env, fetchImpl = fetch, ctx = null)
           let customerUserId = null;
           let doneCaseInfo = null;
           let wasDone = false;
+          // 狀態降級禁止（事故：已完成後點已聯絡洗回狀態重啟提醒）
+          if (pbCase && fixflowStatusRank(newStatus) < fixflowStatusRank(pbCase.status)) {
+            await sendReply(fetchImpl, env, event.replyToken,
+              `案件 ${leadId} 目前是「${pbCase.status}」，不能改回「${newStatus}」，狀態沒有變更。`);
+            accepted++;
+            continue;
+          }
           try {
             const caseRaw = await env.QUEUE.get(`fixflow:case:${leadId}`);
             const caseInfo = JSON.parse(caseRaw || "null");
@@ -4027,8 +4497,8 @@ export async function handleRequest(request, env, fetchImpl = fetch, ctx = null)
               wasDone = caseInfo.status === "已完成";
               caseInfo.status = newStatus;
               caseInfo.humanHandoff = false; // 真人已接手/結案，恢復自動流程
-              if (newStatus === "已完成") caseInfo.doneAt = event.timestamp || Date.now();
-              else caseInfo.contactedAt = event.timestamp || Date.now();
+              if (newStatus === "已完成") caseInfo.doneAt = caseInfo.doneAt || event.timestamp || Date.now();
+              else caseInfo.contactedAt = caseInfo.contactedAt || event.timestamp || Date.now();
               doneCaseInfo = caseInfo;
               await env.QUEUE.put(`fixflow:case:${leadId}`, JSON.stringify(caseInfo), {
                 expirationTtl: FIXFLOW_CASE_TTL_SECONDS,
@@ -4084,18 +4554,34 @@ export async function handleRequest(request, env, fetchImpl = fetch, ctx = null)
               ...(newStatus === "已完成" ? { doneAt: event.timestamp || Date.now() } : { contactedAt: event.timestamp || Date.now() }) },
           }), { expirationTtl: QUEUE_TTL_SECONDS });
           accepted++;
-          await sendReply(fetchImpl, env, event.replyToken, `${newStatus === "已完成" ? "✔" : "✅"} 已標記案件 ${leadId}「${newStatus}」${actorName ? `（${actorName}）` : ""}，案件表會同步更新，不會再提醒。${newStatus === "已完成" && !wasDone ? "完工回報已傳給客人。" : ""}`);
-          scheduleBackground((async () => {
-            // 完工回報推播客人 1 則＋排保養提醒（重複點已完成不重推）
-            if (newStatus === "已完成" && !wasDone && doneCaseInfo) {
+          if (customerUserId) {
+            await env.QUEUE.delete(`fixflow:human:${customerUserId}`).catch(() => {});
+          }
+          // 完工推播失敗可重試（事故：推播失敗後再點已完成被 wasDone 擋掉，
+          // 回覆還謊稱已傳）：先推播再依結果誠實回覆老闆。
+          let completionNote = "";
+          if (newStatus === "已完成" && doneCaseInfo) {
+            if (doneCaseInfo.completionNotifiedAt) {
+              completionNote = "完工回報先前已傳給客人，不重複傳。";
+            } else if (!fixflowFeatureOn("completionReport")) {
+              completionNote = "";
+            } else {
               const shopPhone = (await env.QUEUE.get(FIXFLOW_SHOP_PHONE_KEY).catch(() => null)) || SHOP_CONFIG.shop.phone || "";
               const pushResult = await pushFixflowCompletion(fetchImpl, env, doneCaseInfo, shopPhone);
               if (pushResult.ok) {
                 await updateFixflowCaseFlags(env, leadId,
                   { completionNotifiedAt: Date.now() }, customerUserId);
+                completionNote = "完工回報已傳給客人。";
+              } else {
+                completionNote = "⚠️ 完工回報傳送失敗，請再點一次「已完成」補推給客人。";
               }
+            }
+            if (!wasDone) {
               await scheduleFixflowMaintenance(env, doneCaseInfo, doneCaseInfo.doneAt || Date.now());
             }
+          }
+          await sendReply(fetchImpl, env, event.replyToken, `${newStatus === "已完成" ? "✔" : "✅"} 已標記案件 ${leadId}「${newStatus}」${actorName ? `（${actorName}）` : ""}，案件表會同步更新，不會再提醒。${completionNote}`);
+          scheduleBackground((async () => {
             const raw = await env.QUEUE.get(key).catch(() => null);
             if (raw) { try { await syncFixflowRecord(env, fetchImpl, key, JSON.parse(raw), Date.now(), { ack: false }); } catch { /* cron 再同步 */ } }
           })());
@@ -4194,6 +4680,7 @@ export async function handleRequest(request, env, fetchImpl = fetch, ctx = null)
             urgency: target.urgency || "medium", emergency: Boolean(target.emergency),
             ...(target.info || {}), missing, photos, photoCount: photos.length,
             status: target.status || "待處理",
+            humanHandoff: Boolean(target.humanHandoff),
             createdAt: target.createdAt || null,
           },
         };
@@ -4203,10 +4690,13 @@ export async function handleRequest(request, env, fetchImpl = fetch, ctx = null)
         // 老闆通知額度原則：案件還在進行中補照片只走背景同步（老闆已收過
         // 新案/齊全通知）；已聯絡/已關閉後補照片代表客戶有新資訊，推一則
         // 提醒，每案只推第一次，之後照片只同步 Sheet，避免連傳洗版扣額度。
-        const settled = target.status === "已聯絡" || target.status === "已完成" || target.status === "已關閉" || !open;
-        const shouldNotifyOwner = settled && !target.photoOwnerNotified && ownerTargets.length > 0;
-        const replyText = `📷 照片收到了，已附到案件 ${target.leadId}（第 ${photos.length} 張），師傅會先看照片判斷。`
-          + (missing.length ? `還缺：${missing.join("、")}，直接回我就行。` : "資料齊了，店家確認後會跟你聯絡。");
+        const settled = ["已聯絡", "已完成", "已關閉", "已取消"].includes(target.status) || !open;
+        const humanPeriod = Boolean(target.humanHandoff && (target.status || "待處理") === "待處理");
+        const shouldNotifyOwner = (settled || humanPeriod) && !target.photoOwnerNotified && ownerTargets.length > 0;
+        const replyText = humanPeriod
+          ? `📷 照片收到了，已附到案件 ${target.leadId}（第 ${photos.length} 張）。已經通知店家真人接手，他會直接跟你聯絡 🙏`
+          : `📷 照片收到了，已附到案件 ${target.leadId}（第 ${photos.length} 張），師傅會先看照片判斷。`
+            + (missing.length ? `還缺：${missing.join("、")}，直接回我就行。` : "資料齊了，店家確認後會跟你聯絡。");
         const ownerPhotoText = `📷【FixFlow 補照片】案件 ${target.leadId} 客戶補傳照片（共 ${photos.length} 張，狀態：${target.status || "最近案件"}），照片在 LINE 對話裡，案件表會同步張數。`;
         const ownerPhotoCard = fixflowOwnerCard({
           leadId: target.leadId, isNew: false, category: target.category || "自動門維修",
@@ -4264,34 +4754,53 @@ export async function handleRequest(request, env, fetchImpl = fetch, ctx = null)
         scheduleBackground(syncFixflowRecord(env, fetchImpl, queueKey(event), record, Date.now(), { ack: false }).catch(() => {}));
         continue;
       }
-      // 老闆群組綁定/解綁/模式指令：群組 @OA 才處理，一般群聊不觸發建案
+      // 老闆群組綁定/解綁/模式：需授權（事故：任何群組 @OA 就能劫走通知）
+      // 操作者=已綁老闆本人，或綁定時附老闆綁定碼「綁定老闆群組 123456」。
       if (event && event.type === "message" && event.message && event.message.type === "text"
           && event.source && event.source.type === "group" && event.source.groupId
           && shouldAccept(event)) {
         const cmdText = String(event.message.text || "");
         const modeMatch = cmdText.match(/老闆通知模式\s*(個人|群組|兩者|最省)/);
         if (/綁定老闆群組/.test(cmdText) || /解綁老闆群組/.test(cmdText) || modeMatch) {
+          const ownerId = await env.QUEUE.get(FIXFLOW_OWNER_KEY).catch(() => null);
+          const isOwner = Boolean(ownerId && event.source.userId === ownerId);
+          const deny = async () => {
+            await sendReply(fetchImpl, env, event.replyToken,
+              "這個指令只有已綁定的老闆本人能操作，沒有變更任何設定。綁定群組請老闆本人在群組 @我傳「綁定老闆群組」，或附綁定碼傳「綁定老闆群組 123456」。");
+          };
           if (/解綁老闆群組/.test(cmdText)) {
-            const bound = await env.QUEUE.get(FIXFLOW_OWNER_GROUP_KEY).catch(() => null);
-            if (bound === event.source.groupId) await env.QUEUE.delete(FIXFLOW_OWNER_GROUP_KEY);
-            await sendReply(fetchImpl, env, event.replyToken,
-              bound === event.source.groupId
-                ? "好，老闆群組已解綁，之後案件通知改推老闆個人 LINE。"
-                : "這個群組本來就不是綁定的老闆群組，沒有變更。");
-          } else if (/綁定老闆群組/.test(cmdText)) {
-            await env.QUEUE.put(FIXFLOW_OWNER_GROUP_KEY, event.source.groupId);
-            const curMode = await env.QUEUE.get(FIXFLOW_OWNER_MODE_KEY).catch(() => null);
-            await sendReply(fetchImpl, env, event.replyToken,
-              `✅ 老闆群組綁定好了。預設最省推法：新案件和緊急推到這個群組，大家第一時間看得到；資料齊全、逾時提醒、每日彙總只推老闆個人，省 LINE 額度。點卡片「已聯絡」就會停追。\n目前模式：${curMode === "both" ? "兩者全推" : curMode === "personal" ? "只推個人" : curMode === "group" ? "群組全推" : "最省混合"}。要改模式在群組 @我傳「老闆通知模式 群組」或「老闆通知模式 個人」。`);
-          } else if (modeMatch) {
-            const bound = await env.QUEUE.get(FIXFLOW_OWNER_GROUP_KEY).catch(() => null);
-            if (bound !== event.source.groupId) {
-              await sendReply(fetchImpl, env, event.replyToken, "這個群組還沒綁定，先 @我傳「綁定老闆群組」。");
-            } else {
-              const mode = modeMatch[1] === "個人" ? "personal" : modeMatch[1] === "兩者" ? "both" : modeMatch[1] === "最省" ? "mixed" : "group";
-              await env.QUEUE.put(FIXFLOW_OWNER_MODE_KEY, mode);
+            if (!isOwner) await deny();
+            else {
+              const bound = await env.QUEUE.get(FIXFLOW_OWNER_GROUP_KEY).catch(() => null);
+              if (bound === event.source.groupId) await env.QUEUE.delete(FIXFLOW_OWNER_GROUP_KEY);
               await sendReply(fetchImpl, env, event.replyToken,
-                `好，老闆通知模式改成「${modeMatch[1]}」了。${mode === "both" ? "提醒一下：群組推播以成員數計 LINE 額度，兩者都推額度用最快。" : ""}`);
+                bound === event.source.groupId
+                  ? "好，老闆群組已解綁，之後案件通知改推老闆個人 LINE。"
+                  : "這個群組本來就不是綁定的老闆群組，沒有變更。");
+            }
+          } else if (/綁定老闆群組/.test(cmdText)) {
+            const codeMatch = cmdText.match(/綁定老闆群組\s*(\d{6})/);
+            const authorized = isOwner || (codeMatch
+              ? await verifyOwnerBindCode(env, codeMatch[1]) : false);
+            if (!authorized) await deny();
+            else {
+              await env.QUEUE.put(FIXFLOW_OWNER_GROUP_KEY, event.source.groupId);
+              const curMode = await env.QUEUE.get(FIXFLOW_OWNER_MODE_KEY).catch(() => null);
+              await sendReply(fetchImpl, env, event.replyToken,
+                `✅ 老闆群組綁定好了。預設最省推法：新案件和緊急推到這個群組，大家第一時間看得到；資料齊全、逾時提醒、每日彙總只推老闆個人，省 LINE 額度。點卡片「已聯絡」就會停追。\n目前模式：${curMode === "both" ? "兩者全推" : curMode === "personal" ? "只推個人" : curMode === "group" ? "群組全推" : "最省混合"}。要改模式請老闆本人在群組 @我傳「老闆通知模式 群組」或「老闆通知模式 個人」。`);
+            }
+          } else if (modeMatch) {
+            if (!isOwner) await deny();
+            else {
+              const bound = await env.QUEUE.get(FIXFLOW_OWNER_GROUP_KEY).catch(() => null);
+              if (bound !== event.source.groupId) {
+                await sendReply(fetchImpl, env, event.replyToken, "這個群組還沒綁定，先 @我傳「綁定老闆群組」。");
+              } else {
+                const mode = modeMatch[1] === "個人" ? "personal" : modeMatch[1] === "兩者" ? "both" : modeMatch[1] === "最省" ? "mixed" : "group";
+                await env.QUEUE.put(FIXFLOW_OWNER_MODE_KEY, mode);
+                await sendReply(fetchImpl, env, event.replyToken,
+                  `好，老闆通知模式改成「${modeMatch[1]}」了。${mode === "both" ? "提醒一下：群組推播以成員數計 LINE 額度，兩者都推額度用最快。" : ""}`);
+              }
             }
           }
           accepted++;
@@ -4312,7 +4821,7 @@ export async function handleRequest(request, env, fetchImpl = fetch, ctx = null)
         const text = event.message.text;
         const openKey = `fixflow:open:${src.userId}`;
         const text0 = text;
-        const info = extractFixflowInfo(text0);
+        let info = extractFixflowInfo(text0);
         let wantsNew = /新案件|另外登記|另外一扇|另一道門|再一扇|第二扇/.test(text0);
         const dedupId = event.webhookEventId || event.message.id;
         const seenKey = dedupId ? `fixflow:seen:${dedupId}` : null;
@@ -4321,7 +4830,8 @@ export async function handleRequest(request, env, fetchImpl = fetch, ctx = null)
         // KV 讀取平行化：reply token 有時效，秒回前少做循序 KV 操作
         const pendingPhotosKey = `fixflow:pending-photos:${src.userId}`;
         const lastKey = `fixflow:last:${src.userId}`;
-        const [openRaw, lastRaw, seenRaw, seqRaw, shopPhoneRaw, pendingPhotosRaw, ownerTargetsRaw, sheetUrlRaw] = await Promise.all([
+        const pendingLocationKey = `fixflow:pending-location:${src.userId}`;
+        const [openRaw, lastRaw, seenRaw, seqRaw, shopPhoneRaw, pendingPhotosRaw, ownerTargetsRaw, sheetUrlRaw, pendingLocationRaw] = await Promise.all([
           env.QUEUE.get(openKey).catch(() => null),
           env.QUEUE.get(lastKey).catch(() => null),
           seenKey ? env.QUEUE.get(seenKey).catch(() => null) : Promise.resolve(null),
@@ -4330,6 +4840,7 @@ export async function handleRequest(request, env, fetchImpl = fetch, ctx = null)
           env.QUEUE.get(pendingPhotosKey).catch(() => null),
           loadOwnerConfig(env),
           env.QUEUE.get(FIXFLOW_SHEET_URL_KEY).catch(() => null),
+          env.QUEUE.get(pendingLocationKey).catch(() => null),
         ]);
         const shopPhone = shopPhoneRaw || SHOP_CONFIG.shop.phone || "";
         const parseCase = (raw) => { try { return JSON.parse(raw || "null"); } catch { return null; } };
@@ -4345,6 +4856,80 @@ export async function handleRequest(request, env, fetchImpl = fetch, ctx = null)
           open = await findRecentFixflowCase(env, src.userId)
             || (last && last.leadId ? last : null);
         }
+        // 選單 fallback（事故：未設官網/電話點公司介紹/聯絡被併案或進管家佇列）
+        if (/^(公司介紹|聯絡店家)$/.test(text0.trim()) && seenRaw !== "1") {
+          const website = validWebsiteUrl(await env.QUEUE.get(FIXFLOW_WEBSITE_URL_KEY).catch(() => null))
+            || validWebsiteUrl(SHOP_CONFIG.shop.websiteProductUrl);
+          const shop = SHOP_CONFIG.shop || {};
+          const lines = [];
+          if (text0.trim() === "公司介紹") {
+            lines.push(shop.name ? `這裡是${shop.name}，提供${SHOP_CONFIG.industry}服務。`
+              : `這裡提供${SHOP_CONFIG.industry}服務，登記後店家會跟你聯絡。`);
+            if (shop.serviceArea) lines.push(`服務地區：${shop.serviceArea}`);
+            if (shop.businessHours) lines.push(`營業時間：${shop.businessHours}`);
+            lines.push(website ? `公司介紹：${website}` : "官網還沒設定，有問題直接傳訊息給我，或點下方選單登記，我幫你轉給店家。");
+          } else {
+            lines.push(shopPhone ? `店家電話：${shopPhone}，直接打過去就行。`
+              : "店家電話還沒設定，直接傳訊息給我，我幫你登記並通知店家聯絡你。");
+            if (shop.businessHours) lines.push(`營業時間：${shop.businessHours}`);
+            if (website) lines.push(`公司介紹：${website}`);
+          }
+          await sendReply(fetchImpl, env, event.replyToken, lines.join("\n"), fixflowQuickReply([]));
+          if (seenKey) scheduleBackground(env.QUEUE.put(seenKey, "1", { expirationTtl: QUEUE_TTL_SECONDS }));
+          accepted++;
+          continue;
+        }
+        // 取消意圖（事故：「取消這件/不用了」被併案追問、提醒不停）
+        if (isCancelCaseText(text0) && !isButlerCommand(text0) && seenRaw !== "1") {
+          const active = open && (open.status || "待處理") === "待處理" ? open
+            : (last && (last.status || "待處理") === "待處理" ? last : null);
+          if (seenKey) scheduleBackground(env.QUEUE.put(seenKey, "1", { expirationTtl: QUEUE_TTL_SECONDS }));
+          accepted++;
+          if (!active) {
+            await sendReply(fetchImpl, env, event.replyToken,
+              "好，沒問題。目前沒有進行中的案件，之後有需要再傳訊息給我就行 🙏", fixflowQuickReply([]));
+            continue;
+          }
+          const cancelled = { ...active, status: "已取消", humanHandoff: false,
+            cancelledAt: event.timestamp || Date.now(),
+            messages: [...(active.messages || []), text0].slice(-30) };
+          const cancelKey = `${event.timestamp || Date.now()}-fixflow-cancel-${active.leadId}`;
+          await Promise.all([
+            env.QUEUE.put(openKey, JSON.stringify(cancelled), { expirationTtl: QUEUE_TTL_SECONDS }).catch(() => {}),
+            env.QUEUE.put(lastKey, JSON.stringify(cancelled), { expirationTtl: QUEUE_TTL_SECONDS }).catch(() => {}),
+            updateFixflowCaseFlags(env, active.leadId,
+              { status: "已取消", humanHandoff: false, cancelledAt: cancelled.cancelledAt }, src.userId),
+            env.QUEUE.put(cancelKey, JSON.stringify({
+              type: "fixflow_status", text: `【FixFlow 客人取消 ${active.leadId}】${text0}`,
+              userId: src.userId, sourceType: "user", replyToken: event.replyToken || null,
+              timestamp: event.timestamp || null, messageId: event.message.id || null,
+              fixflow: { leadId: active.leadId, status: "已取消", customerUserId: src.userId,
+                humanHandoff: false, cancelledAt: cancelled.cancelledAt,
+                allMessages: cancelled.messages, eventLabel: "客人取消案件" },
+            }), { expirationTtl: QUEUE_TTL_SECONDS }),
+          ]);
+          await sendReply(fetchImpl, env, event.replyToken,
+            `好，案件 ${active.leadId} 已取消，不會再提醒店家聯絡。之後有需要再傳訊息給我就行 🙏`,
+            fixflowQuickReply([]));
+          scheduleBackground((async () => {
+            const ownerCfg = ownerTargetsRaw;
+            const targets = ownerCfg.ownerId
+              ? [{ to: ownerCfg.ownerId, kind: "personal" }]
+              : resolveOwnerTargets({ ...ownerCfg, stage: "complete" });
+            const altText = `🚫【FixFlow 客人取消】案件 ${active.leadId} 客人表示取消（${text0}），請不用再聯絡，提醒已停止。`;
+            const card = fixflowOwnerCard({
+              leadId: active.leadId, isNew: false, category: active.category || SHOP_CONFIG.defaultCategory,
+              urgency: active.urgency || "medium", emergency: false, info: active.info || {},
+              missing: [], text: altText, titleOverride: "🚫 客人取消案件", altTextOverride: altText,
+              sheetUrl: sheetUrlRaw || "",
+            });
+            await Promise.all(targets.map((t) =>
+              sendPushMessagesDetailed(fetchImpl, env, t.to, [card], altText)));
+            const raw = await env.QUEUE.get(cancelKey).catch(() => null);
+            if (raw) { try { await syncFixflowRecord(env, fetchImpl, cancelKey, JSON.parse(raw), Date.now(), { ack: false }); } catch { /* cron */ } }
+          })());
+          continue;
+        }
         // 找真人（2026-12-28 使用者定）：回覆通知店家真人接手＋推播老闆個人
         // 1 則＋暫停自動追問；老闆點已聯絡/已完成後恢復。重複喊不重推。
         if (isHumanHandoffText(text0) && !isButlerCommand(text0) && seenRaw !== "1") {
@@ -4355,9 +4940,23 @@ export async function handleRequest(request, env, fetchImpl = fetch, ctx = null)
               "已經通知店家真人接手了，他會直接跟你聯絡，先不用再補資料 🙏");
             continue;
           }
+          // 無案/已完成案找真人防重複推播（per-user 冷卻 30 分鐘）
+          const humanFlagRaw = await env.QUEUE.get(`fixflow:human:${src.userId}`).catch(() => null);
+          let humanFlag = null;
+          try { humanFlag = JSON.parse(humanFlagRaw || "null"); } catch { humanFlag = null; }
+          const humanNow = event.timestamp || Date.now();
+          if (humanFlag && humanNow - (humanFlag.at || 0) < 30 * 60 * 1000) {
+            await sendReply(fetchImpl, env, event.replyToken,
+              "已經通知店家真人接手了，他會直接跟你聯絡，先不用重複傳 🙏");
+            continue;
+          }
+          await env.QUEUE.put(`fixflow:human:${src.userId}`, JSON.stringify({
+            at: humanNow, leadId: open ? open.leadId : null,
+          }), { expirationTtl: QUEUE_TTL_SECONDS }).catch(() => {});
+          const activeOpen = open && (open.status || "待處理") === "待處理" ? open : null;
           const leadId = open ? open.leadId : null;
-          const patch = { humanHandoff: true, humanRequestedAt: event.timestamp || Date.now() };
-          if (open && leadId) {
+          const patch = { humanHandoff: true, humanRequestedAt: humanNow, photoOwnerNotified: false };
+          if (activeOpen && leadId) {
             open = { ...open, ...patch, messages: [...(open.messages || []), text0].slice(-30) };
             await Promise.all([
               env.QUEUE.put(openKey, JSON.stringify(open), { expirationTtl: QUEUE_TTL_SECONDS }).catch(() => {}),
@@ -4381,7 +4980,7 @@ export async function handleRequest(request, env, fetchImpl = fetch, ctx = null)
           }
           const emergencyNow = classifyFixflow(text0).emergency;
           const replyText = "好，我通知店家真人接手 🙋 他會直接跟你聯絡，這邊先不追問資料了。"
-            + (emergencyNow ? "狀況緊急的話先切掉門的電源、不要站在作動範圍，有人受傷打 119。" : "");
+            + (emergencyNow ? `狀況緊急的話${(SHOP_CONFIG.emergency && SHOP_CONFIG.emergency.genericSafety) || "先注意安全，有人受傷打 119。"}` : "");
           const ownerCfg = ownerTargetsRaw;
           const targets = ownerCfg.ownerId
             ? [{ to: ownerCfg.ownerId, kind: "personal" }]
@@ -4389,11 +4988,11 @@ export async function handleRequest(request, env, fetchImpl = fetch, ctx = null)
           const humanInfo = (open && open.info) || info;
           const missingNow = open ? fixflowMissing(humanInfo, open.category || "") : [];
           const altText = `🙋【FixFlow 客人找真人】${leadId ? `案件 ${leadId}` : "尚未登記案件"}`
-            + `${info.company || info.contactName ? `（${info.company || info.contactName}）` : ""}`
-            + `${info.phone ? `，電話 ${info.phone}` : ""}，客人要求真人接手，自動追問已暫停，請盡快聯絡。`;
+            + `${humanInfo.company || humanInfo.contactName ? `（${humanInfo.company || humanInfo.contactName}）` : ""}`
+            + `${humanInfo.phone ? `，電話 ${humanInfo.phone}` : ""}，客人要求真人接手，自動追問已暫停，請盡快聯絡。`;
           const card = fixflowOwnerCard({
             leadId: leadId || "未登記", isNew: false,
-            category: (open && open.category) || "自動門維修",
+            category: (open && open.category) || SHOP_CONFIG.defaultCategory,
             urgency: "high", emergency: emergencyNow, info: humanInfo, missing: missingNow,
             text: altText, titleOverride: "🙋 客人找真人", altTextOverride: altText,
             humanHandoff: true,
@@ -4449,7 +5048,17 @@ export async function handleRequest(request, env, fetchImpl = fetch, ctx = null)
           continue;
         }
         // 禮貌短句：友善短回，不回卡、不改案件（截圖「謝謝」回整張卡教訓）
-        if (open && isPoliteText(text0) && seenRaw !== "1") {
+        if (isPoliteText(text0) && seenRaw !== "1"
+            && (!open || (open.status || "待處理") === "待處理"
+              || ["已聯絡", "已完成", "已關閉", "已取消"].includes(open.status))) {
+          if (!open || (open.status || "待處理") !== "待處理") {
+            await sendReply(fetchImpl, env, event.replyToken,
+              `不客氣 🙏 之後${SHOP_CONFIG.productName}有狀況，直接傳訊息或點下方選單登記就行。`,
+              fixflowQuickReply([]));
+            if (seenKey) scheduleBackground(env.QUEUE.put(seenKey, "1", { expirationTtl: QUEUE_TTL_SECONDS }));
+            accepted++;
+            continue;
+          }
           const openMissing = fixflowMissing(open.info || {}, open.category || "");
           await sendReply(fetchImpl, env, event.replyToken,
             openMissing.length
@@ -4463,16 +5072,34 @@ export async function handleRequest(request, env, fetchImpl = fetch, ctx = null)
         // 新意圖衝突：未結案件中傳不同分類需求，不直接改舊案分類。
         // 舊案資料已齊全→直接開新案；未齊全→文字確認另外登記或併入。
         const incomingCls = classifyFixflow(text0);
+        // 已完成/已聯絡/已關閉後傳新故障關鍵字開新案（事故：併回舊案老闆沒收到新通知）
+        const settledStatus = open && ["已聯絡", "已完成", "已關閉", "已取消"].includes(open.status);
+        const faultSignal = Boolean(info.symptom
+          || /維修|修理|壞了|不開|不關|卡住|異音|感應不到|沒反應|很慢|緊急/.test(text0));
+        if (settledStatus && !wantsNew && isFixflowText(text0) && faultSignal
+            && !isButlerCommand(text0)) {
+          wantsNew = true;
+        }
+        const intentSignal = /新機安裝|估價|詢價|保養|安裝/.test(text0)
+          || Boolean(info.symptom) || /維修|修理/.test(text0);
         const intentConflict = Boolean(open && !wantsNew && isFixflowText(text0)
+          && (open.status || "待處理") === "待處理"
           && !incomingCls.emergency && open.category
           && incomingCls.category !== open.category
           && !(open.category === "緊急")
-          && /新機安裝|估價|詢價|保養|安裝/.test(text0));
+          && intentSignal);
         if (intentConflict && seenRaw !== "1") {
           const openMissing = fixflowMissing(open.info || {}, open.category || "");
           if (openMissing.length === 0) {
             wantsNew = true; // 舊案已成立，新需求另外開案
           } else {
+            // 記住原意圖訊息（事故：點併入這件後原需求消失）
+            open = { ...open, pendingIntent: { text: text0, category: incomingCls.category,
+              at: event.timestamp || Date.now() } };
+            await Promise.all([
+              env.QUEUE.put(openKey, JSON.stringify(open), { expirationTtl: QUEUE_TTL_SECONDS }).catch(() => {}),
+              env.QUEUE.put(lastKey, JSON.stringify(open), { expirationTtl: QUEUE_TTL_SECONDS }).catch(() => {}),
+            ]);
             await sendReply(fetchImpl, env, event.replyToken,
               `這是要另外登記${incomingCls.category}嗎？上一件${open.category}還差${fixflowMissingShort(openMissing).join("、")}，我先不混在一起，你點下面選一下。`,
               { items: quickItems([
@@ -4485,8 +5112,16 @@ export async function handleRequest(request, env, fetchImpl = fetch, ctx = null)
           }
         }
         const mergeChoice = Boolean(open && /^併入這件/.test(text0.trim()));
+        const pendingIntentText = open && open.pendingIntent ? open.pendingIntent.text : "";
+        if (pendingIntentText && (mergeChoice || wantsNew)) {
+          const pendingInfo = extractFixflowInfo(pendingIntentText);
+          const mergedPending = { ...pendingInfo };
+          for (const [k, v] of Object.entries(info)) if (v) mergedPending[k] = v;
+          info = mergedPending;
+        }
         const routeFixflow = !isButlerCommand(text0)
-          && (isFixflowText(text0) || mergeChoice || (open && !wantsNew));
+          && (isFixflowText(text0) || mergeChoice || (open && !wantsNew)
+            || (wantsNew && Boolean(open || pendingIntentText)));
         if (routeFixflow) {
           if (seenRaw === "1") continue; // 已完整處理過的重送才跳過
           const isNew = !open || wantsNew;
@@ -4499,9 +5134,26 @@ export async function handleRequest(request, env, fetchImpl = fetch, ctx = null)
           if (isNew) {
             const seq = (parseInt(seqRaw || "0", 10) || 0) + 1;
             await env.QUEUE.put(seqKey, String(seq), { expirationTtl: 2 * QUEUE_TTL_SECONDS });
-            leadId = `FF-${stamp}-${String(seq).padStart(3, "0")}`;
-            mergedInfo = info;
-            allMessages = [text0];
+            leadId = fixflowLeadId(stamp, seq);
+            mergedInfo = { ...info };
+            // 另外登記/結案後新故障帶舊案聯絡資料（不帶舊時間/舊症狀）
+            if (wantsNew && open && open.info) {
+              for (const k of ["company", "contactName", "phone", "area", "address", "doorType"]) {
+                if (!mergedInfo[k] && open.info[k]) mergedInfo[k] = open.info[k];
+              }
+            }
+            allMessages = pendingIntentText && pendingIntentText !== text0
+              ? [pendingIntentText, text0] : [text0];
+            // 無案先傳的位置附上新案
+            let pendingLoc = null;
+            try { pendingLoc = JSON.parse(pendingLocationRaw || "null"); } catch { pendingLoc = null; }
+            if (pendingLoc && pendingLoc.address) {
+              const locInfo = pendingLoc.info || extractFixflowInfo(pendingLoc.address);
+              if (!mergedInfo.address && locInfo.address) mergedInfo.address = locInfo.address;
+              if (!mergedInfo.address) mergedInfo.address = String(pendingLoc.address).slice(0, 80);
+              if (!mergedInfo.area && locInfo.area) mergedInfo.area = locInfo.area;
+              allMessages = [...allMessages, `位置：${pendingLoc.address}`];
+            }
             createdAt = event.timestamp || Date.now();
           } else {
             leadId = open.leadId;
@@ -4515,12 +5167,19 @@ export async function handleRequest(request, env, fetchImpl = fetch, ctx = null)
               company: info.company || open.info?.company || "",
               contactName: info.contactName || open.info?.contactName || "",
             };
-            allMessages = [...(open.messages || []), text0];
+            allMessages = mergeChoice && pendingIntentText
+              ? [...(open.messages || []), pendingIntentText, text0]
+              : [...(open.messages || []), text0];
             createdAt = open.createdAt || event.timestamp || Date.now();
           }
           // 分類以開案為準，補充訊息不改分類（新意圖已在上方攔截確認）；
           // 緊急詞出現才升級緊急，急迫度取較高者
-          const freshCls = classifyFixflow(text0);
+          let freshCls = classifyFixflow(pendingIntentText && wantsNew ? pendingIntentText : text0);
+          if (mergeChoice && pendingIntentText) {
+            // 併入不改分類，但症狀/急迫度吸收原意圖
+            const pCls = classifyFixflow(pendingIntentText);
+            freshCls = { ...freshCls, urgency: pCls.urgency === "high" ? "high" : freshCls.urgency };
+          }
           const prevMissing = isNew ? null : fixflowMissing(open.info || {}, open.category || "");
           const cls = isNew ? freshCls : {
             category: freshCls.emergency ? "緊急" : (open.category || freshCls.category),
@@ -4533,7 +5192,10 @@ export async function handleRequest(request, env, fetchImpl = fetch, ctx = null)
           const becameComplete = !isNew && prevMissing && prevMissing.length > 0 && missing.length === 0;
           // 確認資訊後要修改：補正訊息併案後重出訂單成立卡再確認一次，
           // 並通知老闆資訊已修改（1 則）
-          const corrected = Boolean(!isNew && open.awaitingCorrection && missing.length === 0);
+          const infoChanged = !isNew && ["company", "contactName", "area", "address",
+            "phone", "preferredTime", "doorType", "symptom"].some(
+            (k) => mergedInfo[k] && mergedInfo[k] !== ((open.info || {})[k] || ""));
+          const corrected = Boolean(!isNew && open.awaitingCorrection && missing.length === 0 && infoChanged);
           const replyMode = isNew ? "new-card" : (becameComplete || corrected) ? "complete-card" : "supplement-text";
           const notifyOwner = Boolean(isNew || becameComplete || corrected || (freshCls.emergency && !(open && open.emergency)));
           // 佇列先寫（2026-12-28 15:10 教訓）：LINE API 卡住/handler 中斷時
@@ -4583,12 +5245,16 @@ export async function handleRequest(request, env, fetchImpl = fetch, ctx = null)
             infoConfirmed: record.fixflow.infoConfirmed,
             awaitingCorrection: record.fixflow.awaitingCorrection,
             humanHandoff: record.fixflow.humanHandoff,
+            pendingIntent: (isNew || mergeChoice) ? null : (open && open.pendingIntent) || null,
           };
           await Promise.all([
             env.QUEUE.put(openKey, JSON.stringify(openState), { expirationTtl: QUEUE_TTL_SECONDS }).catch(() => {}),
             env.QUEUE.put(`fixflow:last:${src.userId}`, JSON.stringify(openState), { expirationTtl: QUEUE_TTL_SECONDS }).catch(() => {}),
             isNew && pendingPhotos.length
               ? env.QUEUE.delete(pendingPhotosKey).catch(() => {})
+              : Promise.resolve(),
+            isNew && pendingLocationRaw
+              ? env.QUEUE.delete(pendingLocationKey).catch(() => {})
               : Promise.resolve(),
             // 案件索引完整寫入（逾時提醒/每日彙總掃這份，TTL 30 天）；
             // 合併保留提醒計數與已聯絡/已完成狀態，不被補充訊息洗掉
@@ -4655,9 +5321,9 @@ export async function handleRequest(request, env, fetchImpl = fetch, ctx = null)
     if (url.searchParams.get("full") !== "1" && !pending) {
       return jsonResponse({ ok: true, count: 0, messages: [] });
     }
-    const listed = await env.QUEUE.list();
+    const listedNames = await listKvKeys(env);
     const messages = [];
-    for (const { name } of listed.keys) {
+    for (const name of listedNames) {
       if (isInternalKey(name)) continue;
       const raw = await env.QUEUE.get(name);
       if (raw == null) continue;
@@ -4719,6 +5385,7 @@ export async function handleRequest(request, env, fetchImpl = fetch, ctx = null)
       method: "POST",
       headers: {
         "Content-Type": "application/json",
+        "X-Line-Retry-Key": crypto.randomUUID(),
         Authorization: `Bearer ${env.LINE_CHANNEL_ACCESS_TOKEN}`,
       },
       body: JSON.stringify({

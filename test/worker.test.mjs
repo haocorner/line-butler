@@ -160,7 +160,7 @@ test("/push：需 Bearer，呼叫 LINE push API 並回傳結果", async () => {
 test("/health：免授權回 ok，不洩漏設定", async () => {
   const res = await handleRequest(new Request("https://w/health"), mockEnv(mockKV()));
   assert.equal(res.status, 200);
-  assert.deepEqual(await res.json(), { ok: true, fixflow: "module-replies-2026-12-28" });
+  assert.deepEqual(await res.json(), { ok: true, fixflow: "module-finalfix-2026-12-28" });
 });
 
 test("/queue：沒訊息時不呼叫 KV list（省免費額度）；ack 不撤旗標、旗標夠舊才撤", async () => {
@@ -1960,7 +1960,7 @@ test("模組化：老闆綁定碼、歡迎訊息、位置併案、狀態總覽�
   // 狀態總覽不含秘密
   const st = await (await handleRequest(new Request("https://w/fixflow/status", auth), env)).json();
   assert.equal(st.ownerBound, true);
-  assert.equal(st.module.version, "module-replies-2026-12-28");
+  assert.equal(st.module.version, "module-finalfix-2026-12-28");
   assert.doesNotMatch(JSON.stringify(st), new RegExp(QUEUE_TOKEN));
   // 案件頁安全標頭
   kv.store.set("fixflow:casesToken", "tok123");
@@ -2216,4 +2216,677 @@ test("保養提醒一鍵登記：帶舊案資料開保養新案，只追問時�
   assert.notEqual(open.leadId, "FF-OLD");
   assert.equal(open.category, "保養維護");
   assert.equal(JSON.parse(kv.store.get("fixflow:maintain:FF-OLD")).bookedLeadId, open.leadId);
+});
+
+// ---------- finalfix 回歸（2026-12-28 事故命名：正例＋近失例） ----------
+const ffBodies = (calls) => calls.map((c) => String(c.opts.body || "")).join("\n");
+const ffPushTos = (calls) => calls.filter((c) => c.url.includes("/message/push"))
+  .map((c) => JSON.parse(c.opts.body).to);
+const ffPb = (data, userId = "U123", source = null) => ({
+  type: "postback", timestamp: Date.now(), replyToken: "rt-ff",
+  source: source || { type: "user", userId }, postback: { data },
+});
+const ffGroup = (text, userId, groupId = "Cgroup1", id = "ffg" + Math.random()) => ({
+  type: "message", replyToken: "rt-ffg", timestamp: Date.now(),
+  source: { type: "group", groupId, userId },
+  message: { type: "text", id, text, mention: { mentionees: [{ isSelf: true, type: "user" }] } },
+});
+async function ffWebhook(env, events, fetchImpl) {
+  const body = JSON.stringify({ destination: "Uxxx", events });
+  const calls = [];
+  const impl = fetchImpl || (async (url, opts) => {
+    calls.push({ url, opts });
+    return new Response("{}", { status: 200 });
+  });
+  const req = new Request("https://worker.example/webhook", {
+    method: "POST",
+    headers: { "Content-Type": "application/json", "X-Line-Signature": sign(body) },
+    body,
+  });
+  const res = await handleRequest(req, env, impl);
+  return { res, calls, body: await res.clone().json().catch(() => null) };
+}
+const ffCase = (kv, leadId, over = {}) => kv.store.set(`fixflow:case:${leadId}`, JSON.stringify({
+  leadId, customerUserId: "U123", status: "待處理", category: "自動門維修",
+  urgency: "medium", emergency: false, createdAt: Date.now(), missing: [],
+  info: { contactName: "張柏芝", phone: "0917111222", area: "台中市北屯區",
+    address: "台中市北屯區太原路三段100號", preferredTime: "明天下午",
+    doorType: "自動門", symptom: "門卡住" },
+  messages: ["自動門門卡住"], history: [], photoCount: 0, ...over,
+}));
+
+test("事故finalfix-1 群組綁定授權：陌生人綁定/解綁/模式拒絕不覆寫，老闆與綁定碼可綁", async () => {
+  const kv = mockKV(); const env = mockEnv(kv);
+  kv.store.set("fixflow:owner", "Uowner");
+  kv.store.set("fixflow:ownerGroup", "Corig");
+  // 近失例：陌生人在別的群組綁定/解綁/改模式全拒絕
+  let r = await postWebhook(env, [ffGroup("@管家 綁定老闆群組", "Ustranger", "Cevil", "s1")]);
+  assert.equal(kv.store.get("fixflow:ownerGroup"), "Corig");
+  assert.match(ffBodies(r.calls), /只有已綁定的老闆/);
+  await postWebhook(env, [ffGroup("@管家 解綁老闆群組", "Ustranger", "Corig", "s2")]);
+  assert.equal(kv.store.get("fixflow:ownerGroup"), "Corig");
+  await postWebhook(env, [ffGroup("@管家 老闆通知模式 兩者", "Ustranger", "Corig", "s3")]);
+  assert.equal(kv.store.get("fixflow:ownerMode"), undefined);
+  // 正例：附綁定碼可綁新群組，碼消耗
+  kv.store.set("fixflow:ownerBindCode", "123456");
+  r = await postWebhook(env, [ffGroup("@管家 綁定老闆群組 123456", "Utech", "Cnew", "s4")]);
+  assert.equal(kv.store.get("fixflow:ownerGroup"), "Cnew");
+  assert.equal(kv.store.get("fixflow:ownerBindCode"), undefined);
+  // 正例：老闆本人改模式/解綁
+  await postWebhook(env, [ffGroup("@管家 老闆通知模式 群組", "Uowner", "Cnew", "s5")]);
+  assert.equal(kv.store.get("fixflow:ownerMode"), "group");
+  await postWebhook(env, [ffGroup("@管家 解綁老闆群組", "Uowner", "Cnew", "s6")]);
+  assert.equal(kv.store.has("fixflow:ownerGroup"), false);
+});
+
+test("事故finalfix-2 postback驗身分：陌生人不能改狀態/評分/確認，幽靈案不建不推，開關關閉不生效", async () => {
+  const { configureShop, resetShopConfig } = await import("../worker.js");
+  const kv = mockKV(); const env = mockEnv(kv);
+  kv.store.set("fixflow:owner", "Uowner");
+  kv.store.set("fixflow:ownerGroup", "Cgroup1");
+  ffCase(kv, "FF-SEC-1", { status: "已完成" });
+  // 近失例：客人自己點已聯絡、陌生人評分/確認全拒絕
+  let r = await postWebhook(env, [ffPb("action=fixflow_contacted&id=FF-SEC-1", "U123")]);
+  assert.equal(JSON.parse(kv.store.get("fixflow:case:FF-SEC-1")).status, "已完成");
+  assert.match(ffBodies(r.calls), /只有店家老闆/);
+  r = await postWebhook(env, [ffPb("action=fixflow_rate&id=FF-SEC-1&value=bad", "Ustranger")]);
+  assert.equal(JSON.parse(kv.store.get("fixflow:case:FF-SEC-1")).satisfaction, undefined);
+  assert.equal(ffPushTos(r.calls).length, 0);
+  r = await postWebhook(env, [ffPb("action=fixflow_confirm_ok&id=FF-SEC-1", "Ustranger")]);
+  assert.equal(JSON.parse(kv.store.get("fixflow:case:FF-SEC-1")).infoConfirmed, undefined);
+  // 幽靈案：不存在案件不建案不進佇列不推播
+  const before = queueRecords(kv).length;
+  r = await postWebhook(env, [ffPb("action=fixflow_done&id=FF-GHOST", "Uowner")]);
+  assert.equal(kv.store.has("fixflow:case:FF-GHOST"), false);
+  assert.equal(queueRecords(kv).length, before);
+  assert.equal(ffPushTos(r.calls).length, 0);
+  assert.match(ffBodies(r.calls), /找不到這件案件/);
+  // 正例：綁定群組成員可點已聯絡（新案）
+  ffCase(kv, "FF-SEC-2");
+  r = await postWebhook(env, [ffPb("action=fixflow_contacted&id=FF-SEC-2", "Utech",
+    { type: "group", groupId: "Cgroup1", userId: "Utech" })]);
+  assert.equal(JSON.parse(kv.store.get("fixflow:case:FF-SEC-2")).status, "已聯絡");
+  // features 關閉：評分不生效
+  try {
+    configureShop({ features: { satisfaction: { enabled: false } } });
+    r = await postWebhook(env, [ffPb("action=fixflow_rate&id=FF-SEC-1&value=good", "U123")]);
+    assert.equal(JSON.parse(kv.store.get("fixflow:case:FF-SEC-1")).satisfaction, undefined);
+    assert.match(ffBodies(r.calls), /沒有開啟/);
+  } finally { resetShopConfig(); }
+});
+
+test("事故finalfix-3 綁定碼錯誤5次作廢、成功通知舊老闆；近失例4次錯仍可綁", async () => {
+  const kv = mockKV(); const env = mockEnv(kv);
+  kv.store.set("fixflow:owner", "Uold");
+  kv.store.set("fixflow:ownerBindCode", "654321");
+  for (let i = 0; i < 4; i++) {
+    const ev = textEvent({ id: "bc" + i, text: "綁定老闆 000000" });
+    ev.source.userId = "Uattacker";
+    await postWebhook(env, [ev]);
+  }
+  assert.equal(kv.store.get("fixflow:ownerBindCode"), "654321"); // 4 次未作廢
+  const ev5 = textEvent({ id: "bc5", text: "綁定老闆 000000" });
+  ev5.source.userId = "Uattacker";
+  await postWebhook(env, [ev5]);
+  assert.equal(kv.store.has("fixflow:ownerBindCode"), false); // 第 5 次作廢
+  const evOk = textEvent({ id: "bc6", text: "綁定老闆 654321" });
+  evOk.source.userId = "Unew";
+  await postWebhook(env, [evOk]);
+  assert.equal(kv.store.get("fixflow:owner"), "Uold"); // 作廢後對碼也綁不了
+  // 正例：新碼綁定成功通知舊老闆
+  kv.store.set("fixflow:ownerBindCode", "111222");
+  const evNew = textEvent({ id: "bc7", text: "綁定老闆 111222" });
+  evNew.source.userId = "Unew";
+  const r = await postWebhook(env, [evNew]);
+  assert.equal(kv.store.get("fixflow:owner"), "Unew");
+  assert.ok(r.calls.some((c) => c.url.includes("/push")
+    && JSON.parse(c.opts.body).to === "Uold" && ffBodies([c]).includes("接手")));
+});
+
+test("事故finalfix-4/5/6 CSV公式注入中和、shop-config深層剔秘密、JSON/CSP安全標頭", async () => {
+  const { fixflowCasesCsv, configureShop, resetShopConfig } = await import("../worker.js");
+  const csv = fixflowCasesCsv([{
+    leadId: "FF-1", createdAt: Date.now(), category: "自動門維修", status: "待處理",
+    info: { company: "=HYPERLINK(\"http://evil\")", phone: "+886912345678",
+      address: "@SUM(1+1)", symptom: "-2+3" }, missing: [],
+  }]);
+  assert.match(csv, /"'=HYPERLINK/);
+  assert.match(csv, /"'\+886/);
+  assert.match(csv, /"'@SUM/);
+  assert.match(csv, /"'-2\+3/);
+  assert.doesNotMatch(csv, /"=HYPERLINK/);
+  // 深層剔除：巢狀 secret/token/apiKey 不存 KV 不回傳
+  const kv = mockKV(); const env = mockEnv(kv);
+  const auth = { Authorization: `Bearer ${QUEUE_TOKEN}`, "Content-Type": "application/json" };
+  const post = await handleRequest(new Request("https://w/fixflow/shop-config", {
+    method: "POST", headers: auth,
+    body: JSON.stringify({ shop: { name: "測試店", apiKey: "leak1" },
+      features: { humanHandoff: { enabled: true, token: "leak2" } },
+      nested: { deep: { secret: "leak3" } } }),
+  }), env);
+  const bodyText = await post.text();
+  assert.doesNotMatch(bodyText, /leak1|leak2|leak3/);
+  assert.doesNotMatch(kv.store.get("fixflow:shopConfig"), /leak1|leak2|leak3/);
+  assert.equal(post.headers.get("Cache-Control"), "no-store");
+  assert.equal(post.headers.get("X-Content-Type-Options"), "nosniff");
+  resetShopConfig();
+  // 案件頁 CSP frame-ancestors none
+  kv.store.set("fixflow:casesToken", "tok123");
+  const page = await handleRequest(new Request("https://w/fixflow/cases?key=tok123"), env);
+  assert.match(page.headers.get("Content-Security-Policy"), /frame-ancestors 'none'/);
+  const health = await handleRequest(new Request("https://w/health"), env);
+  assert.equal(health.headers.get("Cache-Control"), "no-store");
+  assert.equal(health.headers.get("X-Content-Type-Options"), "nosniff");
+});
+
+test("事故finalfix-7 sync合併不復活：狀態只進不退、旗標OR、messages合併去重", async () => {
+  const { mergeFixflowCaseRecord } = await import("../worker.js");
+  const existing = {
+    leadId: "FF-M1", customerUserId: "U123", status: "已完成", category: "自動門維修",
+    info: { contactName: "張柏芝", phone: "0917111222", address: "台中市北屯區太原路三段100號",
+      area: "台中市北屯區", preferredTime: "明天下午", doorType: "自動門", symptom: "門卡住" },
+    missing: [], messages: ["自動門門卡住", "補電話"], infoConfirmed: true,
+    maintenanceOptOut: true, photoCount: 2, history: [],
+  };
+  const stale = mergeFixflowCaseRecord(existing, {
+    type: "fixflow", timestamp: 1000, userId: "U123",
+    fixflow: { leadId: "FF-M1", isNew: true, status: "待處理", category: "自動門維修",
+      missing: ["聯絡電話"], allMessages: ["自動門門卡住"], photoCount: 0 },
+  }, 2000);
+  assert.equal(stale.status, "已完成");
+  assert.equal(stale.infoConfirmed, true);
+  assert.equal(stale.maintenanceOptOut, true);
+  assert.deepEqual(stale.messages, ["自動門門卡住", "補電話"]);
+  assert.deepEqual(stale.missing, []);
+  assert.equal(stale.photoCount, 2);
+  // 正例：新訊息合併進來不重複
+  const fresh = mergeFixflowCaseRecord(existing, {
+    type: "fixflow", timestamp: 3000, userId: "U123",
+    fixflow: { leadId: "FF-M1", status: "已完成", allMessages: ["自動門門卡住", "補電話", "謝謝"] },
+  }, 4000);
+  assert.deepEqual(fresh.messages, ["自動門門卡住", "補電話", "謝謝"]);
+});
+
+test("事故finalfix-8/9 結案後新故障開新案通知老闆；狀態降級禁止（postback+案件頁）", async () => {
+  const kv = mockKV(); const env = mockEnv(kv);
+  kv.store.set("fixflow:owner", "Uowner");
+  ffCase(kv, "FF-OLD-1", { status: "已完成" });
+  kv.store.set("fixflow:open:U123", JSON.stringify({
+    leadId: "FF-OLD-1", status: "已完成", category: "自動門維修", createdAt: Date.now(),
+    info: { contactName: "張柏芝", phone: "0917111222", area: "台中市北屯區",
+      address: "台中市北屯區太原路三段100號", preferredTime: "明天下午",
+      doorType: "自動門", symptom: "門卡住" }, messages: ["舊案"], photos: [],
+  }));
+  const r = await postWebhook(env, [textEvent({ id: "newfault1", text: "自動門又感應不到了" })]);
+  const recs = queueRecords(kv).filter((x) => x.type === "fixflow");
+  assert.equal(recs[recs.length - 1].fixflow.isNew, true);
+  assert.notEqual(recs[recs.length - 1].fixflow.leadId, "FF-OLD-1");
+  assert.ok(ffPushTos(r.calls).includes("Uowner")); // 新案通知老闆
+  assert.equal(JSON.parse(kv.store.get("fixflow:case:FF-OLD-1")).status, "已完成");
+  // 降級：已完成點已聯絡拒絕
+  const r2 = await postWebhook(env, [ffPb("action=fixflow_contacted&id=FF-OLD-1", "Uowner")]);
+  assert.equal(JSON.parse(kv.store.get("fixflow:case:FF-OLD-1")).status, "已完成");
+  assert.match(ffBodies(r2.calls), /不能改回/);
+  // 案件頁降級 409
+  kv.store.set("fixflow:casesToken", "tok123");
+  const form = new FormData(); form.set("leadId", "FF-OLD-1"); form.set("status", "已聯絡");
+  const upd = await handleRequest(new Request("https://w/fixflow/cases/status?key=tok123",
+    { method: "POST", body: form }), env);
+  assert.equal(upd.status, 409);
+  assert.equal(JSON.parse(kv.store.get("fixflow:case:FF-OLD-1")).status, "已完成");
+});
+
+test("事故finalfix-10 D1/KV旗標一致：loadCases合併取較新狀態不讓D1舊值蓋KV", async () => {
+  const { loadFixflowCases } = await import("../worker.js");
+  const kv = mockKV();
+  const base = { leadId: "FF-D1", customerUserId: "U123", category: "自動門維修",
+    createdAt: 1000, info: { contactName: "張柏芝", phone: "0917111222" },
+    missing: [], messages: ["a"], history: [] };
+  kv.store.set("fixflow:case:FF-D1", JSON.stringify({
+    ...base, status: "已完成", infoConfirmed: true, updatedAt: 5000, messages: ["a", "b"],
+  }));
+  const env = { ...mockEnv(kv), DB: {
+    prepare: (sql) => ({
+      run: async () => ({}),
+      all: async () => ({ results: [{ data: JSON.stringify({
+        ...base, status: "待處理", infoConfirmed: false, updatedAt: 1000, messages: ["a"],
+      }) }] }),
+    }),
+  } };
+  const cases = await loadFixflowCases(env);
+  assert.equal(cases.length, 1);
+  assert.equal(cases[0].status, "已完成");
+  assert.equal(cases[0].infoConfirmed, true);
+  assert.deepEqual(cases[0].messages, ["a", "b"]);
+});
+
+test("事故finalfix-11 位置併案補齊寫索引/completeAt/通知老闆；無案先傳位置開案附上", async () => {
+  const kv = mockKV(); const env = mockEnv(kv);
+  kv.store.set("fixflow:owner", "Uowner");
+  await postWebhook(env, [textEvent({ id: "loc-a",
+    text: "自動門門卡住 張柏芝 0917-111-222 明天下午方便" })]);
+  const leadId = JSON.parse(kv.store.get("fixflow:open:U123")).leadId;
+  assert.equal(JSON.parse(kv.store.get(`fixflow:case:${leadId}`)).completeAt, null);
+  const r = await postWebhook(env, [{ type: "message", timestamp: Date.now(), replyToken: "rt-loc",
+    source: { type: "user", userId: "U123" },
+    message: { id: "loc-b", type: "location", title: "門市", address: "台中市北屯區景賢路215號" } }]);
+  const caseInfo = JSON.parse(kv.store.get(`fixflow:case:${leadId}`));
+  assert.match(caseInfo.info.address, /景賢路215號/);
+  assert.ok(caseInfo.completeAt > 0);
+  assert.deepEqual(caseInfo.missing, []);
+  assert.ok(ffPushTos(r.calls).includes("Uowner")); // 補齊通知老闆
+  // 無案先傳位置 → pending，開案附上
+  const kv2 = mockKV(); const env2 = mockEnv(kv2);
+  await postWebhook(env2, [{ type: "message", timestamp: Date.now(), replyToken: "rt-loc2",
+    source: { type: "user", userId: "U999" },
+    message: { id: "loc-c", type: "location", address: "台中市西屯區文心路三段100號" } }]);
+  assert.ok(kv2.store.has("fixflow:pending-location:U999"));
+  const ev = textEvent({ id: "loc-d", text: "自動門門卡住" });
+  ev.source.userId = "U999";
+  await postWebhook(env2, [ev]);
+  const open2 = JSON.parse(kv2.store.get("fixflow:open:U999"));
+  assert.match(open2.info.address, /文心路三段100號/);
+  assert.equal(kv2.store.has("fixflow:pending-location:U999"), false);
+});
+
+test("事故finalfix-12/17 maintain_book去重驗紀錄、optout全域新案不再排", async () => {
+  const kv = mockKV(); const env = mockEnv(kv);
+  kv.store.set("fixflow:owner", "Uowner");
+  // 幽靈保養登記不建案
+  let r = await postWebhook(env, [ffPb("action=fixflow_maintain_book&id=FF-GHOST", "U123")]);
+  assert.equal(queueRecords(kv).filter((x) => x.type === "fixflow").length, 0);
+  assert.match(ffBodies(r.calls), /找不到這件案件/);
+  kv.store.set("fixflow:maintain:FF-OLD", JSON.stringify({
+    leadId: "FF-OLD", customerUserId: "U123", dueAt: Date.now() - 1000,
+    info: { contactName: "張柏芝", phone: "0917111222", area: "台中市北屯區",
+      address: "台中市北屯區太原路三段100號", doorType: "自動門" },
+  }));
+  r = await postWebhook(env, [ffPb("action=fixflow_maintain_book&id=FF-OLD", "U123")]);
+  const booked = JSON.parse(kv.store.get("fixflow:maintain:FF-OLD")).bookedLeadId;
+  assert.ok(booked);
+  const countAfterFirst = queueRecords(kv).filter((x) => x.type === "fixflow").length;
+  r = await postWebhook(env, [ffPb("action=fixflow_maintain_book&id=FF-OLD", "U123")]);
+  assert.equal(queueRecords(kv).filter((x) => x.type === "fixflow").length, countAfterFirst);
+  assert.match(ffBodies(r.calls), /已經幫你登記保養/);
+  // optout 全域：之後新案完工不再排保養
+  await postWebhook(env, [ffPb("action=fixflow_maintain_optout&id=FF-OLD", "U123")]);
+  assert.ok(kv.store.has("fixflow:maintain-optout:U123"));
+  const { scheduleFixflowMaintenance } = await import("../worker.js");
+  const scheduled = await scheduleFixflowMaintenance(env, {
+    leadId: "FF-NEW-9", customerUserId: "U123", info: {},
+  });
+  assert.equal(scheduled, null);
+  assert.equal(kv.store.has("fixflow:maintain:FF-NEW-9"), false);
+});
+
+test("事故finalfix-13 完工推播失敗可重試：再點已完成補推、回覆誠實標示失敗", async () => {
+  const kv = mockKV(); const env = mockEnv(kv);
+  kv.store.set("fixflow:owner", "Uowner");
+  ffCase(kv, "FF-DONE-1");
+  let pushFail = true;
+  const calls = [];
+  const fetchImpl = async (url, opts) => {
+    calls.push({ url, opts });
+    if (pushFail && url.includes("/message/push")) return new Response("err", { status: 500 });
+    return new Response("{}", { status: 200 });
+  };
+  let r = await ffWebhook(env, [ffPb("action=fixflow_done&id=FF-DONE-1", "Uowner")], fetchImpl);
+  assert.match(ffBodies(calls), /完工回報傳送失敗/);
+  assert.doesNotMatch(ffBodies(calls), /完工回報已傳給客人/);
+  assert.equal(JSON.parse(kv.store.get("fixflow:case:FF-DONE-1")).completionNotifiedAt, undefined);
+  pushFail = false;
+  calls.length = 0;
+  r = await ffWebhook(env, [ffPb("action=fixflow_done&id=FF-DONE-1", "Uowner")], fetchImpl);
+  assert.ok(calls.some((c) => c.url.includes("/push")
+    && JSON.parse(c.opts.body).to === "U123" && ffBodies([c]).includes("完工回報")));
+  assert.match(ffBodies(calls), /完工回報已傳給客人/);
+  assert.ok(JSON.parse(kv.store.get("fixflow:case:FF-DONE-1")).completionNotifiedAt > 0);
+  // 近失例：已通知再點不重推
+  calls.length = 0;
+  await ffWebhook(env, [ffPb("action=fixflow_done&id=FF-DONE-1", "Uowner")], fetchImpl);
+  assert.equal(calls.filter((c) => c.url.includes("/push")).length, 0);
+  assert.match(ffBodies(calls), /先前已傳/);
+});
+
+test("事故finalfix-14 找真人無案/已完成防重複推播；真人期間照片不追問並通知老闆", async () => {
+  const kv = mockKV(); const env = mockEnv(kv);
+  kv.store.set("fixflow:owner", "Uowner");
+  let r = await postWebhook(env, [textEvent({ id: "h1", text: "找真人" })]);
+  assert.equal(ffPushTos(r.calls).filter((t) => t === "Uowner").length, 1);
+  r = await postWebhook(env, [textEvent({ id: "h2", text: "真人客服" })]);
+  assert.equal(ffPushTos(r.calls).length, 0); // 冷卻內不重推
+  assert.match(ffBodies(r.calls), /已經通知/);
+  // 真人期間照片
+  const kv2 = mockKV(); const env2 = mockEnv(kv2);
+  kv2.store.set("fixflow:owner", "Uowner");
+  await postWebhook(env2, [textEvent({ id: "h3", text: "自動門門卡住" })]);
+  await postWebhook(env2, [textEvent({ id: "h4", text: "找真人" })]);
+  r = await postWebhook(env2, [{ type: "message", timestamp: Date.now(), replyToken: "rt-img",
+    webhookEventId: "evt-himg", source: { type: "user", userId: "U123" },
+    message: { id: "himg1", type: "image" } }]);
+  assert.match(ffBodies(r.calls), /真人接手/);
+  assert.doesNotMatch(ffBodies(r.calls.filter((c) => c.url.includes("/reply"))), /還缺/);
+  assert.ok(ffPushTos(r.calls).includes("Uowner"));
+});
+
+test("事故finalfix-15 取消意圖標記取消通知老闆停提醒；禮貌詞無案短回；影片語音引導", async () => {
+  const kv = mockKV(); const env = mockEnv(kv);
+  kv.store.set("fixflow:owner", "Uowner");
+  await postWebhook(env, [textEvent({ id: "c1",
+    text: "自動門門卡住 張柏芝 0917-111-222 台中市北屯區太原路三段100號 明天下午方便" })]);
+  const leadId = JSON.parse(kv.store.get("fixflow:open:U123")).leadId;
+  let r = await postWebhook(env, [textEvent({ id: "c2", text: "不用了，取消這件" })]);
+  assert.equal(JSON.parse(kv.store.get(`fixflow:case:${leadId}`)).status, "已取消");
+  assert.match(ffBodies(r.calls), /已取消/);
+  assert.ok(r.calls.some((c) => c.url.includes("/push")
+    && JSON.parse(c.opts.body).to === "Uowner" && ffBodies([c]).includes("取消")));
+  const { fixflowReminderDue } = await import("../worker.js");
+  assert.equal(fixflowReminderDue(
+    JSON.parse(kv.store.get(`fixflow:case:${leadId}`)), Date.now() + 86400e3), false);
+  // 近失例：取消提醒是管家指令不取消案件
+  const kv2 = mockKV(); const env2 = mockEnv(kv2);
+  await postWebhook(env2, [textEvent({ id: "c3", text: "自動門門卡住" })]);
+  const lead2 = JSON.parse(kv2.store.get("fixflow:open:U123")).leadId;
+  r = await postWebhook(env2, [textEvent({ id: "c4", text: "取消剛才的提醒" })]);
+  assert.notEqual(JSON.parse(kv2.store.get(`fixflow:case:${lead2}`)).status, "已取消");
+  // 禮貌詞無案短回不進管家佇列
+  const kv3 = mockKV(); const env3 = mockEnv(kv3);
+  r = await postWebhook(env3, [textEvent({ id: "c5", text: "謝謝您" })]);
+  assert.match(ffBodies(r.calls), /不客氣/);
+  assert.equal(queueRecords(kv3).length, 0);
+  // 影片/語音引導傳照片或文字
+  for (const [id, type] of [["c6", "video"], ["c7", "audio"]]) {
+    r = await postWebhook(env3, [{ type: "message", timestamp: Date.now(), replyToken: "rt-" + id,
+      source: { type: "user", userId: "U123" }, message: { id, type } }]);
+    assert.match(ffBodies(r.calls), /改傳照片|打字描述/);
+    assert.equal(queueRecords(kv3).length, 0);
+  }
+});
+
+test("事故finalfix-16 確認修改需真的變更才通知老闆、名字改X可改、未齊確認不預標", async () => {
+  const kv = mockKV(); const env = mockEnv(kv);
+  kv.store.set("fixflow:owner", "Uowner");
+  await postWebhook(env, [textEvent({ id: "cf1",
+    text: "自動門門卡住 張柏芝 0917-111-222 台中市北屯區太原路三段100號 明天下午方便" })]);
+  const leadId = JSON.parse(kv.store.get("fixflow:open:U123")).leadId;
+  await postWebhook(env, [ffPb(`action=fixflow_confirm_edit&id=${leadId}`, "U123")]);
+  // 近失例：沒給變更內容不通知老闆
+  let r = await postWebhook(env, [textEvent({ id: "cf2", text: "嗯嗯" })]);
+  assert.equal(ffPushTos(r.calls).filter((t) => t === "Uowner").length, 0);
+  // 正例：名字改X 真的改並通知
+  r = await postWebhook(env, [textEvent({ id: "cf3", text: "名字改陳小明" })]);
+  assert.equal(JSON.parse(kv.store.get("fixflow:open:U123")).info.contactName, "陳小明");
+  assert.ok(r.calls.some((c) => c.url.includes("/push")
+    && JSON.parse(c.opts.body).to === "Uowner" && ffBodies([c]).includes("資訊已修改")));
+  // 未齊按確認不預先標記
+  const kv2 = mockKV(); const env2 = mockEnv(kv2);
+  ffCase(kv2, "FF-CF-2", { info: { symptom: "門卡住" }, missing: ["聯絡電話"] });
+  r = await postWebhook(env2, [ffPb("action=fixflow_confirm_ok&id=FF-CF-2", "U123")]);
+  assert.equal(JSON.parse(kv2.store.get("fixflow:case:FF-CF-2")).infoConfirmed, undefined);
+  assert.match(ffBodies(r.calls), /先不標記/);
+});
+
+test("事故finalfix-18/19 部分目標失敗只補失敗目標、push帶冪等鍵", async () => {
+  const kv = mockKV(); const env = mockEnv(kv);
+  kv.store.set("fixflow:owner", "Uowner");
+  kv.store.set("fixflow:ownerGroup", "Cgroup1");
+  kv.store.set("fixflow:ownerMode", "both");
+  let groupFail = true;
+  const calls = [];
+  const fetchImpl = async (url, opts) => {
+    calls.push({ url, opts });
+    if (groupFail && url.includes("/push") && JSON.parse(opts.body).to === "Cgroup1") {
+      return new Response("err", { status: 500 });
+    }
+    return new Response("{}", { status: 200 });
+  };
+  await ffWebhook(env, [textEvent({ id: "p1", text: "自動門門卡住" })], fetchImpl);
+  // push 帶 X-Line-Retry-Key UUID
+  const pushCall = calls.find((c) => c.url.includes("/push"));
+  assert.match(pushCall.opts.headers["X-Line-Retry-Key"],
+    /^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$/);
+  const recKey = [...kv.store.keys()].find((k) => !k.startsWith("fixflow:") && k !== "__pending__");
+  const rec = JSON.parse(kv.store.get(recKey));
+  assert.deepEqual(rec.fixflow.ownerDeliveredTargets, ["Uowner"]);
+  assert.deepEqual(rec.fixflow.ownerFailedTargets, ["Cgroup1"]);
+  // redeliver 只補群組、不重推老闆個人
+  groupFail = false;
+  calls.length = 0;
+  const auth = { Authorization: `Bearer ${QUEUE_TOKEN}`, "Content-Type": "application/json" };
+  const res = await handleRequest(new Request("https://w/fixflow/redeliver", {
+    method: "POST", headers: auth, body: JSON.stringify({ key: recKey }),
+  }), env, fetchImpl);
+  assert.equal((await res.json()).ok, true);
+  assert.deepEqual(ffPushTos(calls), ["Cgroup1"]);
+});
+
+test("事故finalfix-18b 提醒/彙總部分失敗只補失敗目標", async () => {
+  const kv = mockKV(); const env = mockEnv(kv);
+  kv.store.set("fixflow:owner", "Uowner");
+  kv.store.set("fixflow:ownerGroup", "Cgroup1");
+  kv.store.set("fixflow:ownerMode", "both");
+  const now = Date.now();
+  ffCase(kv, "FF-RM-1", { createdAt: now - 3600e3, completeAt: now - 3600e3 });
+  let groupFail = true;
+  const calls = [];
+  const fetchImpl = async (url, opts) => {
+    calls.push({ url, opts });
+    if (groupFail && url.includes("/push") && JSON.parse(opts.body).to === "Cgroup1") {
+      return new Response("err", { status: 500 });
+    }
+    return new Response("{}", { status: 200 });
+  };
+  let s = await handleScheduled(env, fetchImpl, now, {});
+  assert.deepEqual(s.reminded, []);
+  assert.deepEqual(JSON.parse(kv.store.get("fixflow:case:FF-RM-1")).remindDelivered.targets, ["Uowner"]);
+  groupFail = false;
+  calls.length = 0;
+  s = await handleScheduled(env, fetchImpl, now + 1000, {});
+  assert.deepEqual(s.reminded, ["FF-RM-1"]);
+  assert.deepEqual(ffPushTos(calls), ["Cgroup1"]); // 只補失敗目標
+});
+
+test("事故finalfix-20/21 KV分頁、sync已處理標記不重跑AI、AI分類白名單", async () => {
+  const { listKvKeys, syncFixflowRecord, aiPolishSummaryDetailed } = await import("../worker.js");
+  const store = new Map([["a", "1"], ["b", "2"], ["c", "3"]]);
+  const pagedKv = {
+    store,
+    async put(k, v) { store.set(k, v); },
+    async get(k) { return store.has(k) ? store.get(k) : null; },
+    async delete(k) { store.delete(k); },
+    async list(opts = {}) {
+      const names = [...store.keys()].filter((n) => !opts.prefix || n.startsWith(opts.prefix));
+      const start = opts.cursor ? Number(opts.cursor) : 0;
+      const page = names.slice(start, start + 2);
+      const complete = start + 2 >= names.length;
+      return { keys: page.map((name) => ({ name })),
+        list_complete: complete, cursor: complete ? undefined : String(start + 2) };
+    },
+  };
+  assert.deepEqual(await listKvKeys({ QUEUE: pagedKv }), ["a", "b", "c"]);
+  // sync 標記：第二次不呼叫 AI
+  const kv = mockKV();
+  let aiCalls = 0;
+  const env = { ...mockEnv(kv), FIXFLOW_AI_API_KEY: "test-key" };
+  const fetchImpl = async () => {
+    aiCalls++;
+    return new Response(JSON.stringify({ choices: [{ message: { content:
+      '{"summary":"摘要","category":"不存在的分類"}' } }] }), { status: 200 });
+  };
+  const record = { type: "fixflow", userId: "U123", timestamp: Date.now(),
+    fixflow: { leadId: "FF-SYNC-1", isNew: true, category: "自動門維修", status: "待處理",
+      missing: [], allMessages: ["自動門門卡住"], delivery: "failed",
+      company: "泰山門市", phone: "0917111222", address: "台中市北屯區太原路三段100號",
+      area: "台中市北屯區", preferredTime: "明天下午", doorType: "自動門", symptom: "門卡住" } };
+  await kv.put("k1", JSON.stringify(record));
+  const r1 = await syncFixflowRecord(env, fetchImpl, "k1", record, Date.now(), { ack: false });
+  assert.equal(r1.synced, true);
+  assert.equal(aiCalls, 1);
+  // 白名單外分類不採用
+  assert.equal(JSON.parse(kv.store.get("fixflow:case:FF-SYNC-1")).category, "自動門維修");
+  const marked = JSON.parse(kv.store.get("k1"));
+  assert.ok(marked.fixflow.syncedAt && marked.fixflow.syncHash);
+  const r2 = await syncFixflowRecord(env, fetchImpl, "k1", marked, Date.now(), { ack: false });
+  assert.equal(r2.skipped, "already-synced");
+  assert.equal(aiCalls, 1); // 不重跑 AI
+  const ai = await aiPolishSummaryDetailed(fetchImpl, env, { messages: [], info: {}, missing: [] });
+  assert.equal(ai.category, null);
+});
+
+test("事故finalfix-22 擷取：縣轄市/區+路門牌算齊、+886、只傳姓名、新症狀觸發、今天不誤判", async () => {
+  const { fixflowFullAddress, fixflowMissing, isFixflowText } = await import("../worker.js");
+  let info = extractFixflowInfo("台東縣台東市中正路100號");
+  assert.equal(fixflowFullAddress(info), "台東縣台東市中正路100號");
+  info = extractFixflowInfo("北屯區太原路三段100號");
+  assert.match(fixflowFullAddress(info), /北屯區太原路三段100號/);
+  // 近失例：只有路名門牌沒區不算齊、只有區不算齊
+  assert.equal(fixflowFullAddress(extractFixflowInfo("太原路三段100號")), "");
+  assert.equal(fixflowFullAddress(extractFixflowInfo("台中市北屯區")), "");
+  assert.equal(extractFixflowInfo("電話 +886-912-345-678").phone, "0912345678");
+  assert.equal(extractFixflowInfo("+886912345678").phone, "0912345678");
+  assert.equal(extractFixflowInfo("張柏芝").contactName, "張柏芝");
+  for (const t of ["遙控器壞了", "馬達壞了", "門很慢"]) {
+    assert.equal(isFixflowText(t), true, t);
+    assert.ok(extractFixflowInfo(t).symptom, t);
+    assert.ok(!fixflowMissing(
+      { ...extractFixflowInfo(t), contactName: "張柏芝", phone: "0917111222",
+        address: "台中市北屯區太原路三段100號", area: "台中市北屯區",
+        preferredTime: "明天下午" }, "自動門維修").some((m) => m.includes("故障")), t);
+  }
+  assert.equal(extractFixflowInfo("今天傳給你").preferredTime, "");
+  assert.equal(extractFixflowInfo("今天方便").preferredTime, "");
+  assert.equal(extractFixflowInfo("今天下午方便").preferredTime, "今天下午");
+  assert.equal(extractFixflowInfo("明天方便").preferredTime, "");
+});
+
+test("事故finalfix-23 設定：reminders/dailySummaryHour/casePrefix/保養時段/configureShop(null)/圖行業/中性文案", async () => {
+  const { configureShop, resetShopConfig, fixflowReminderDue, fixflowLeadId,
+    fixflowTroubleshootMessages, fixflowCompletionCard, fixflowMaintenanceCard,
+    fixflowInContactHours } = await import("../worker.js");
+  try {
+    configureShop({
+      industry: "冷氣", productName: "冷氣", casePrefix: "AC",
+      reminders: { afterMinutes: 5, emergencyMinutes: 2, max: 1, dailySummaryHour: 10 },
+      features: { contactHours: { enabled: true, openHour: 10, closeHour: 20, closedWeekdays: [0] } },
+    });
+    const now = Date.now();
+    assert.equal(fixflowReminderDue(
+      { status: "待處理", completeAt: now - 6 * 60000, remindCount: 0 }, now), true);
+    assert.equal(fixflowReminderDue(
+      { status: "待處理", completeAt: now - 6 * 60000, remindCount: 1 }, now), false);
+    assert.equal(fixflowLeadId("20261228", 3), "AC-20261228-003");
+    // 保養時段看 contactHours：週一 9 點未開、11 點營業
+    const taipei = (h) => Date.UTC(2026, 11, 28, h - 8);
+    assert.equal(fixflowInContactHours(taipei(9)), false);
+    assert.equal(fixflowInContactHours(taipei(11)), true);
+    // 簡易排除圖行業不符不附圖
+    const msgs = fixflowTroubleshootMessages("https://w.example");
+    assert.equal(msgs.length, 1);
+    assert.equal(msgs[0].type, "flex");
+    // 完工/保養文案不寫死自動門
+    const completion = JSON.stringify(fixflowCompletionCard(
+      { leadId: "AC-1", category: "冷氣維修", info: {}, shopPhone: "" }));
+    assert.doesNotMatch(completion, /門用起來|門有任何問題/);
+    assert.match(completion, /冷氣用起來/);
+    const maint = JSON.stringify(fixflowMaintenanceCard({ leadId: "AC-1", info: {}, days: 90 }));
+    assert.doesNotMatch(maint, /感應和軌道/);
+  } finally { resetShopConfig(); }
+  // configureShop(null) 重置預設
+  configureShop({ industry: "冷氣", casePrefix: "AC" });
+  const cfg = configureShop(null);
+  assert.equal(cfg.industry, "自動門");
+  assert.equal(cfg.casePrefix, "FF");
+  // dailySummaryHour 生效：設定 10 點，9 點不推、10 點推
+  try {
+    configureShop({ reminders: { dailySummaryHour: 10 } });
+    const kv = mockKV(); const env = mockEnv(kv);
+    kv.store.set("fixflow:owner", "Uowner");
+    ffCase(kv, "FF-DS-1", { createdAt: Date.now() });
+    const calls = [];
+    const fetchImpl = async (url, opts) => {
+      calls.push({ url, opts });
+      return new Response("{}", { status: 200 });
+    };
+    const at9 = Date.UTC(2026, 11, 28, 1, 30); // 台北 9:30 週一
+    let s = await handleScheduled(env, fetchImpl, at9, {});
+    assert.equal(s.dailySent, false);
+    const at10 = Date.UTC(2026, 11, 28, 2, 30); // 台北 10:30
+    s = await handleScheduled(env, fetchImpl, at10, {});
+    assert.equal(s.dailySent, true);
+  } finally { resetShopConfig(); }
+});
+
+test("事故finalfix-24 選單fallback：未設官網/電話點公司介紹/聯絡回資訊不併案不進管家", async () => {
+  const kv = mockKV(); const env = mockEnv(kv);
+  await postWebhook(env, [textEvent({ id: "m1", text: "自動門門卡住" })]);
+  const leadId = JSON.parse(kv.store.get("fixflow:open:U123")).leadId;
+  const before = queueRecords(kv).length;
+  let r = await postWebhook(env, [textEvent({ id: "m2", text: "公司介紹" })]);
+  assert.match(ffBodies(r.calls), /官網還沒設定|提供自動門服務/);
+  assert.equal(queueRecords(kv).length, before);
+  assert.equal(JSON.parse(kv.store.get("fixflow:open:U123")).leadId, leadId);
+  assert.doesNotMatch(JSON.stringify(JSON.parse(kv.store.get("fixflow:open:U123")).messages), /公司介紹/);
+  r = await postWebhook(env, [textEvent({ id: "m3", text: "聯絡店家" })]);
+  assert.match(ffBodies(r.calls), /店家電話還沒設定/);
+  assert.equal(queueRecords(kv).length, before);
+});
+
+test("事故finalfix-25 新意圖：併入記錄原意圖、反向衝突也確認、另外登記帶舊聯絡資料", async () => {
+  // 併入這件記錄原意圖訊息
+  const kv = mockKV(); const env = mockEnv(kv);
+  await postWebhook(env, [textEvent({ id: "i1", text: "自動門門卡住" })]);
+  await postWebhook(env, [textEvent({ id: "i2", text: "想新機安裝自動門，請估價" })]);
+  await postWebhook(env, [textEvent({ id: "i3", text: "併入這件" })]);
+  const recs = queueRecords(kv).filter((x) => x.type === "fixflow");
+  assert.ok(recs[recs.length - 1].fixflow.allMessages.some((m) => m.includes("新機安裝")));
+  assert.equal(recs[recs.length - 1].fixflow.category, "自動門維修");
+  // 反向衝突：安裝案傳維修也確認
+  const kv2 = mockKV(); const env2 = mockEnv(kv2);
+  await postWebhook(env2, [textEvent({ id: "i4", text: "想新機安裝自動門，請估價" })]);
+  let r = await postWebhook(env2, [textEvent({ id: "i5", text: "舊的自動門門卡住想維修" })]);
+  assert.match(ffBodies(r.calls), /另外登記自動門維修嗎/);
+  assert.equal(queueRecords(kv2).filter((x) => x.type === "fixflow").length, 1);
+  // 另外登記帶舊案聯絡資料（不帶舊時間）
+  const kv3 = mockKV(); const env3 = mockEnv(kv3);
+  kv3.store.set("fixflow:owner", "Uowner");
+  await postWebhook(env3, [textEvent({ id: "i6",
+    text: "自動門門卡住 張柏芝 0917-111-222 台中市北屯區太原路三段100號" })]);
+  r = await postWebhook(env3, [textEvent({ id: "i7", text: "另外登記新機安裝自動門" })]);
+  const recs3 = queueRecords(kv3).filter((x) => x.type === "fixflow");
+  const newRec = recs3[recs3.length - 1];
+  assert.equal(newRec.fixflow.isNew, true);
+  assert.equal(newRec.fixflow.contactName, "張柏芝");
+  assert.equal(newRec.fixflow.phone, "0917111222");
+  assert.match(newRec.fixflow.address, /太原路三段100號/);
+  assert.deepEqual(newRec.fixflow.missing, ["方便聯絡的時間"]);
+});
+
+test("事故finalfix-18c 每日彙總部分失敗只補失敗目標；其他近失例", async () => {
+  const kv = mockKV(); const env = mockEnv(kv);
+  kv.store.set("fixflow:owner", "Uowner");
+  kv.store.set("fixflow:ownerGroup", "Cgroup1");
+  kv.store.set("fixflow:ownerMode", "both");
+  ffCase(kv, "FF-DS-9", { createdAt: Date.now() });
+  let groupFail = true;
+  const calls = [];
+  const fetchImpl = async (url, opts) => {
+    calls.push({ url, opts });
+    if (groupFail && url.includes("/push") && JSON.parse(opts.body).to === "Cgroup1") {
+      return new Response("err", { status: 500 });
+    }
+    return new Response("{}", { status: 200 });
+  };
+  const at9 = Date.UTC(2026, 11, 28, 1, 30); // 台北週一 9:30
+  let s = await handleScheduled(env, fetchImpl, at9, {});
+  assert.equal(s.dailySent, false);
+  groupFail = false;
+  calls.length = 0;
+  s = await handleScheduled(env, fetchImpl, at9 + 5 * 60000, {});
+  assert.equal(s.dailySent, true);
+  assert.deepEqual(ffPushTos(calls), ["Cgroup1"]);
+  // 縣轄市近失/正例
+  const { fixflowFullAddress } = await import("../worker.js");
+  assert.equal(fixflowFullAddress(extractFixflowInfo("彰化縣彰化市中山路100號")),
+    "彰化縣彰化市中山路100號");
+  assert.equal(extractFixflowInfo("嗯嗯").contactName, "");
 });
