@@ -89,9 +89,13 @@ OA 回應設定維持：聊天關、Webhook 開、自動回應關、歡迎訊息
 客戶卡無案件表連結。本輪修：長文字截斷加省略號不無聲吃字、altText 上限 400、
 分類/說明字級放大、只缺聯絡資訊時情境按鈕改傳照片＋時間（不給新案入口誤導重開案）。
 
-圖文選單（2026-12-28 使用者核准）：六格維修/估價/保養/詢價/緊急/聯絡
-（2500x1686，明亮分色、緊急紅格），前五格送訊息開案件（分類經測試驗證），
-聯絡撥號示範店家。圖片由 `../rich-menu/make-rich-menu.py` 產生，
+圖文選單（2026-12-28 使用者核准，同日保養格改公司介紹）：六格
+維修/估價/公司介紹/詢價/緊急/聯絡（2500x1686，明亮分色、緊急紅格），
+維修/估價/詢價/緊急送訊息開案件（分類經測試驗證），公司介紹開官網
+（`POST /fixflow/website {url}` 存 KV `fixflow:websiteUrl` 可換店家官網，
+只收 https，沒設定用示範 https://auto-door.com.tw；換連結後重跑
+setup 腳本更新預設選單，舊選單自動清理），聯絡撥號示範店家。
+保養不在選單格，關鍵字「保養」與情境按鈕仍可開保養維護案件。圖片由 `../rich-menu/make-rich-menu.py` 產生，
 `../rich-menu/setup-fixflow-rich-menu.py` 把圖片傳給 Worker
 `POST /fixflow/richmenu`（Bearer），Worker 用既有 LINE token 建選單→上傳→設預設；
 `GET /fixflow/richmenu` 查目前預設。選單常駐下方與快速回覆共存；
@@ -134,7 +138,8 @@ OA 回應設定維持：聊天關、Webhook 開、自動回應關、歡迎訊息
    `LINE_CHANNEL_ACCESS_TOKEN`、`QUEUE_TOKEN`（後台填，不經聊天）。
 3. 店家設定：`POST /fixflow/shop {phone}` 店家電話；
    `POST /fixflow/owner {userId}` 老闆 LINE 綁定（通知推給誰）；
-   圖文選單換店家圖與項目（`POST /fixflow/richmenu`）。
+   圖文選單換店家圖與項目（`POST /fixflow/richmenu`）、公司介紹官網連結
+   （`POST /fixflow/website {url}`，換後重跑 rich-menu setup）。
 4. 案件頁：`POST /fixflow/cases-token` 產生 token →
    `POST /fixflow/cases-url` 存完整連結，老闆卡按鈕自動連案件頁。
 5. 選配：`FIXFLOW_AI_API_KEY`（AI 摘要）、Resend 三設定（通知信）、

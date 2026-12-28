@@ -160,7 +160,7 @@ test("/push：需 Bearer，呼叫 LINE push API 並回傳結果", async () => {
 test("/health：免授權回 ok，不洩漏設定", async () => {
   const res = await handleRequest(new Request("https://w/health"), mockEnv(mockKV()));
   assert.equal(res.status, 200);
-  assert.deepEqual(await res.json(), { ok: true, fixflow: "demo-autodoor-aimodel-2026-12-28" });
+  assert.deepEqual(await res.json(), { ok: true, fixflow: "demo-autodoor-website-2026-12-28" });
 });
 
 test("/queue：沒訊息時不呼叫 KV list（省免費額度）；ack 不撤旗標、旗標夠舊才撤", async () => {
@@ -1245,18 +1245,31 @@ test("建案寫案件索引 completeAt；remind-check 端點授權＋offset 觸�
   assert.ok(calls.some((c) => JSON.parse(c.opts.body).to === "U-owner"));
 });
 
-test("圖文選單：六格動作分類正確、聯絡撥號、bounds 不重疊", async () => {
+test("圖文選單：六格動作正確（公司介紹連官網）、保養關鍵字仍建案、bounds 不重疊", async () => {
   const { fixflowRichMenu, classifyFixflow, isFixflowText } = await import("../worker.js");
   const menu = fixflowRichMenu("04-2291-1234");
   assert.deepEqual(menu.size, { width: 2500, height: 1686 });
   assert.equal(menu.areas.length, 6);
-  const expect = ["自動門維修", "新裝估價", "保養維護", "產品詢價", "緊急"];
-  menu.areas.slice(0, 5).forEach((area, i) => {
-    assert.equal(area.action.type, "message");
-    assert.ok(isFixflowText(area.action.text), area.action.text);
-    assert.equal(classifyFixflow(area.action.text).category, expect[i], area.action.text);
-  });
+  assert.deepEqual(menu.areas.map((a) => a.action.label),
+    ["維修", "估價", "公司介紹", "詢價", "緊急", "聯絡"]);
+  const expect = [[0, "自動門維修"], [1, "新裝估價"], [3, "產品詢價"], [4, "緊急"]];
+  for (const [i, category] of expect) {
+    assert.equal(menu.areas[i].action.type, "message");
+    assert.ok(isFixflowText(menu.areas[i].action.text), menu.areas[i].action.text);
+    assert.equal(classifyFixflow(menu.areas[i].action.text).category, category);
+  }
   assert.equal(classifyFixflow(menu.areas[4].action.text).emergency, true);
+  // 公司介紹：URI 開官網，預設示範連結、可換設定
+  assert.deepEqual(menu.areas[2].action,
+    { type: "uri", label: "公司介紹", uri: "https://auto-door.com.tw" });
+  assert.equal(fixflowRichMenu("04-2291-1234", "https://example.com/about").areas[2].action.uri,
+    "https://example.com/about");
+  assert.equal(fixflowRichMenu("04-2291-1234", "http://insecure.example").areas[2].action.uri,
+    "https://auto-door.com.tw");
+  // 保養不在選單格，關鍵字與情境按鈕文字仍開保養維護案件
+  assert.ok(isFixflowText("保養"));
+  assert.ok(isFixflowText("自動門保養"));
+  assert.equal(classifyFixflow("自動門保養").category, "保養維護");
   assert.equal(menu.areas[5].action.type, "uri");
   assert.equal(menu.areas[5].action.uri, "tel:+886422911234");
   // bounds：3 欄寬度加總 2500、2 列各 843、不重疊
@@ -1267,6 +1280,7 @@ test("圖文選單：六格動作分類正確、聯絡撥號、bounds 不重疊"
 test("圖文選單端點：授權＋建選單→上傳圖→設預設→查詢預設", async () => {
   const kv = mockKV();
   const env = mockEnv(kv);
+  await kv.put("fixflow:richMenuId", "richmenu-old-0");
   const calls = [];
   const fetchImpl = async (url, opts = {}) => {
     calls.push({ url, opts });
@@ -1288,7 +1302,15 @@ test("圖文選單端點：授權＋建選單→上傳圖→設預設→查詢�
     body: JSON.stringify({ imageBase64: imgB64 }),
   }), env, fetchImpl);
   assert.equal(ok.status, 200);
-  assert.deepEqual(await ok.json(), { ok: true, richMenuId: "richmenu-test-1" });
+  assert.deepEqual(await ok.json(), {
+    ok: true, richMenuId: "richmenu-test-1",
+    websiteUrl: "https://auto-door.com.tw", deletedOldRichMenuId: "richmenu-old-0",
+  });
+  assert.ok(calls.some((c) => c.opts.method === "DELETE" &&
+    c.url.endsWith("/v2/bot/richmenu/richmenu-old-0")), "舊選單應被清理");
+  const createBody = JSON.parse(calls.find((c) =>
+    c.url.endsWith("/v2/bot/richmenu") && c.opts.method === "POST").opts.body);
+  assert.equal(createBody.areas[2].action.uri, "https://auto-door.com.tw");
   assert.ok(calls.some((c) => c.url.includes("api-data.line.me") && c.url.includes("/content")));
   assert.ok(calls.some((c) => c.url.endsWith("/v2/bot/user/all/richmenu/richmenu-test-1")));
   assert.equal(kv.store.get("fixflow:richMenuId"), "richmenu-test-1");
@@ -1297,6 +1319,19 @@ test("圖文選單端點：授權＋建選單→上傳圖→設預設→查詢�
   }), env, fetchImpl);
   const statusBody = await status.json();
   assert.equal(statusBody.defaultRichMenuId, "richmenu-test-1");
+  assert.equal(statusBody.websiteUrl, "https://auto-door.com.tw");
+  // 官網連結可換設定（只收 https），換後存 KV 供下次建選單使用
+  const setWeb = await handleRequest(new Request("https://worker.example/fixflow/website", {
+    method: "POST", headers: { Authorization: `Bearer ${QUEUE_TOKEN}` },
+    body: JSON.stringify({ url: "https://example.com" }),
+  }), env, fetchImpl);
+  assert.equal(setWeb.status, 200);
+  assert.equal(kv.store.get("fixflow:websiteUrl"), "https://example.com");
+  const badWeb = await handleRequest(new Request("https://worker.example/fixflow/website", {
+    method: "POST", headers: { Authorization: `Bearer ${QUEUE_TOKEN}` },
+    body: JSON.stringify({ url: "http://example.com" }),
+  }), env, fetchImpl);
+  assert.equal(badWeb.status, 400);
 });
 
 test("FixFlow 快速投遞：狀態 KV 寫入卡住不擋投遞、waitUntil 立即註冊（FF-009）", async () => {

@@ -284,6 +284,10 @@ export const FIXFLOW_DEFAULT_SHOP_PHONE = "04-2291-1234";
 // KV 沒設定或格式不對就不顯示按鈕（不猜預設連結，避免連到別人的表）。
 // 客戶案件卡絕不放此連結（表內有所有客戶個資）。
 export const FIXFLOW_SHEET_URL_KEY = "fixflow:sheetUrl";
+// 圖文選單「公司介紹」官網連結：存 KV 可換店家官網，不寫死交付版；
+// POST /fixflow/website {url} 設定（只收 https），沒設定用示範官網。
+export const FIXFLOW_WEBSITE_URL_KEY = "fixflow:websiteUrl";
+export const FIXFLOW_DEFAULT_WEBSITE_URL = "https://auto-door.com.tw";
 
 // 未聯絡逾時提醒＋每日未處理彙總（2026-12-28 使用者選定，目的：系統接完
 // 老闆不能不知道）。案件索引 fixflow:case:<leadId> 存完整狀態（TTL 30 天，
@@ -346,6 +350,12 @@ export function validSheetUrl(url) {
     const u = new URL(String(url || ""));
     return u.protocol === "https:" ? u.toString() : "";
   } catch { return ""; }
+}
+
+// 官網連結驗證：只收 https，保留原字串（不補尾斜線，選單連結照設定走）
+export function validWebsiteUrl(url) {
+  const raw = String(url || "").trim();
+  try { return new URL(raw).protocol === "https:" ? raw : ""; } catch { return ""; }
 }
 
 export function telUri(phone) {
@@ -1170,15 +1180,17 @@ export async function handleScheduled(env, fetchImpl = fetch, now = Date.now(), 
 }
 
 // ---------- FixFlow 圖文選單（rich menu 六格） ----------
-// 維修/估價/保養/詢價/緊急送訊息開案件（文字經 classifyFixflow 驗證分類正確），
-// 聯絡撥號示範店家。選單常駐對話下方，與快速回覆（輸入框上方）共存不打架；
+// 維修/估價/詢價/緊急送訊息開案件（文字經 classifyFixflow 驗證分類正確），
+// 公司介紹開官網（KV fixflow:websiteUrl 可換，預設示範官網）、聯絡撥號示範店家。
+// 保養不在選單格，但關鍵字「保養」與情境按鈕仍可開保養維護案件。
+// 選單常駐對話下方，與快速回覆（輸入框上方）共存不打架；
 // 一般管家使用時選單也在（示範期同一個 OA），正式交付店家 OA 時即為店家選單。
-export function fixflowRichMenu(shopPhone) {
+export function fixflowRichMenu(shopPhone, websiteUrl) {
   const cellW = [833, 833, 834];
   const actions = [
     { type: "message", label: "維修", text: "新案件，自動門門不開想預約維修" },
     { type: "message", label: "估價", text: "想新裝自動門估價" },
-    { type: "message", label: "保養", text: "自動門保養" },
+    { type: "uri", label: "公司介紹", uri: validWebsiteUrl(websiteUrl) || FIXFLOW_DEFAULT_WEBSITE_URL },
     { type: "message", label: "詢價", text: "自動門產品詢價" },
     { type: "message", label: "緊急", text: "自動門緊急狀況" },
     { type: "uri", label: "聯絡", uri: telUri(shopPhone) || "tel:+886422911234" },
@@ -1391,7 +1403,7 @@ export async function handleRequest(request, env, fetchImpl = fetch, ctx = null)
   const path = url.pathname;
 
   if (path === "/health" && request.method === "GET") {
-    return jsonResponse({ ok: true, fixflow: "demo-autodoor-aimodel-2026-12-28" });
+    return jsonResponse({ ok: true, fixflow: "demo-autodoor-website-2026-12-28" });
   }
 
   // FixFlow 老闆通知對象：存 KV，不寫死在公開 repo；示範期設使用者本人
@@ -1426,6 +1438,18 @@ export async function handleRequest(request, env, fetchImpl = fetch, ctx = null)
     return jsonResponse({ ok: true });
   }
 
+  // FixFlow 公司介紹官網連結（圖文選單「公司介紹」格）：存 KV 可換店家官網，
+  // 只接受 https；換連結後要重跑 setup-fixflow-rich-menu.py 更新預設選單才生效
+  if (path === "/fixflow/website" && request.method === "POST") {
+    if (!isAuthorized(request, env)) return jsonResponse({ error: "unauthorized" }, 401);
+    let body;
+    try { body = await request.json(); } catch { return jsonResponse({ error: "invalid json" }, 400); }
+    const websiteUrl = validWebsiteUrl(body.url);
+    if (!websiteUrl) return jsonResponse({ error: "valid https url is required" }, 400);
+    await env.QUEUE.put(FIXFLOW_WEBSITE_URL_KEY, websiteUrl);
+    return jsonResponse({ ok: true, websiteUrl });
+  }
+
   // FixFlow 診斷：最近投遞狀態（reply/owner push/fallback 的 HTTP 狀態與錯誤）
   if (path === "/fixflow/diag" && request.method === "GET") {
     if (!isAuthorized(request, env)) return jsonResponse({ error: "unauthorized" }, 401);
@@ -1448,6 +1472,7 @@ export async function handleRequest(request, env, fetchImpl = fetch, ctx = null)
       ok: Boolean(res && res.ok), status: res ? res.status : 0,
       defaultRichMenuId: body.richMenuId || null,
       storedRichMenuId: await env.QUEUE.get("fixflow:richMenuId").catch(() => null),
+      websiteUrl: validWebsiteUrl(await env.QUEUE.get(FIXFLOW_WEBSITE_URL_KEY).catch(() => null)) || FIXFLOW_DEFAULT_WEBSITE_URL,
     });
   }
   if (path === "/fixflow/richmenu" && request.method === "POST") {
@@ -1456,10 +1481,15 @@ export async function handleRequest(request, env, fetchImpl = fetch, ctx = null)
     try { body = await request.json(); } catch { return jsonResponse({ error: "invalid json" }, 400); }
     if (!body.imageBase64) return jsonResponse({ error: "imageBase64 is required" }, 400);
     const shopPhone = (await env.QUEUE.get(FIXFLOW_SHOP_PHONE_KEY).catch(() => null)) || FIXFLOW_DEFAULT_SHOP_PHONE;
+    // 公司介紹連結：body.websiteUrl 可同時設定並存 KV，沒給讀 KV、再沒給用示範官網
+    let websiteUrl = validWebsiteUrl(body.websiteUrl);
+    if (websiteUrl) await env.QUEUE.put(FIXFLOW_WEBSITE_URL_KEY, websiteUrl).catch(() => {});
+    else websiteUrl = validWebsiteUrl(await env.QUEUE.get(FIXFLOW_WEBSITE_URL_KEY).catch(() => null)) || FIXFLOW_DEFAULT_WEBSITE_URL;
+    const oldRichMenuId = await env.QUEUE.get("fixflow:richMenuId").catch(() => null);
     const auth = { Authorization: `Bearer ${env.LINE_CHANNEL_ACCESS_TOKEN}` };
     const createRes = await fetchImpl("https://api.line.me/v2/bot/richmenu", {
       method: "POST", headers: { ...auth, "Content-Type": "application/json" },
-      body: JSON.stringify(fixflowRichMenu(shopPhone)),
+      body: JSON.stringify(fixflowRichMenu(shopPhone, websiteUrl)),
     }).catch(() => null);
     let created = {};
     try { created = createRes ? await createRes.json() : {}; } catch { created = {}; }
@@ -1481,7 +1511,15 @@ export async function handleRequest(request, env, fetchImpl = fetch, ctx = null)
       return jsonResponse({ ok: false, step: "set-default", richMenuId, status: defRes ? defRes.status : 0 }, 502);
     }
     await env.QUEUE.put("fixflow:richMenuId", richMenuId).catch(() => {});
-    return jsonResponse({ ok: true, richMenuId });
+    // 清理舊選單（已不是預設才刪，失敗不影響新選單生效）
+    let deletedOldRichMenuId = null;
+    if (oldRichMenuId && oldRichMenuId !== richMenuId) {
+      const delRes = await fetchImpl(`https://api.line.me/v2/bot/richmenu/${oldRichMenuId}`, {
+        method: "DELETE", headers: auth,
+      }).catch(() => null);
+      if (delRes && delRes.ok) deletedOldRichMenuId = oldRichMenuId;
+    }
+    return jsonResponse({ ok: true, richMenuId, websiteUrl, deletedOldRichMenuId });
   }
 
   // FixFlow 逾時提醒/每日彙總手動觸發（Bearer）：cron 每 5 分鐘自動跑，
