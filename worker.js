@@ -630,7 +630,7 @@ export async function handleRequest(request, env, fetchImpl = fetch) {
   const path = url.pathname;
 
   if (path === "/health" && request.method === "GET") {
-    return jsonResponse({ ok: true, fixflow: "demo-autodoor-ui-2026-12-28" });
+    return jsonResponse({ ok: true, fixflow: "demo-autodoor-photo-2026-12-28" });
   }
 
   // FixFlow 老闆通知對象：存 KV，不寫死在公開 repo；示範期設使用者本人
@@ -661,13 +661,40 @@ export async function handleRequest(request, env, fetchImpl = fetch) {
     return jsonResponse({ ok: true, diag: Array.isArray(list) ? list : [] });
   }
 
-  // FixFlow 結案：agent 處理完且資料齊全後關閉未結案件，下一筆維修開新案
+  // FixFlow 結案：agent 處理完且資料齊全後關閉未結案件，下一筆維修開新案。
+  // 結案不刪案件記憶：搬到 fixflow:last:<userId>，之後客戶補傳照片仍能
+  // 附到最近案件並秒回確認（2026-12-28 FF-004 已聯絡後傳照片無回覆教訓）。
   if (path === "/fixflow/close" && request.method === "POST") {
     if (!isAuthorized(request, env)) return jsonResponse({ error: "unauthorized" }, 401);
     let body;
     try { body = await request.json(); } catch { return jsonResponse({ error: "invalid json" }, 400); }
     if (!body.userId) return jsonResponse({ error: "userId is required" }, 400);
-    await env.QUEUE.delete(`fixflow:open:${body.userId}`);
+    const openKey = `fixflow:open:${body.userId}`;
+    let open = null;
+    try { open = JSON.parse((await env.QUEUE.get(openKey)) || "null"); } catch { open = null; }
+    if (open && open.leadId) {
+      await env.QUEUE.put(`fixflow:last:${body.userId}`, JSON.stringify({
+        ...open,
+        status: open.status === "已聯絡" ? "已聯絡" : "已關閉",
+        closedAt: Date.now(),
+      }), { expirationTtl: QUEUE_TTL_SECONDS });
+    }
+    await env.QUEUE.delete(openKey);
+    return jsonResponse({ ok: true });
+  }
+
+  // FixFlow 最近案件補登（Bearer）：舊案件在 last 機制上線前已結案時，
+  // 由 agent 從 Sheet 補登，讓客戶補傳照片仍附得到最近案件
+  if (path === "/fixflow/last" && request.method === "POST") {
+    if (!isAuthorized(request, env)) return jsonResponse({ error: "unauthorized" }, 401);
+    let body;
+    try { body = await request.json(); } catch { return jsonResponse({ error: "invalid json" }, 400); }
+    if (!body.userId || !body.case || !body.case.leadId) {
+      return jsonResponse({ error: "userId and case.leadId are required" }, 400);
+    }
+    await env.QUEUE.put(`fixflow:last:${body.userId}`, JSON.stringify(body.case), {
+      expirationTtl: QUEUE_TTL_SECONDS,
+    });
     return jsonResponse({ ok: true });
   }
 
@@ -718,9 +745,19 @@ export async function handleRequest(request, env, fetchImpl = fetch) {
                 const open = JSON.parse(openRaw || "null");
                 if (open && open.leadId === leadId) {
                   open.status = "已聯絡";
-                  await env.QUEUE.put(`fixflow:open:${customerUserId}`, JSON.stringify(open), {
-                    expirationTtl: QUEUE_TTL_SECONDS,
-                  });
+                  await Promise.all([
+                    env.QUEUE.put(`fixflow:open:${customerUserId}`, JSON.stringify(open), {
+                      expirationTtl: QUEUE_TTL_SECONDS,
+                    }),
+                    // 最近案件同步：之後結案/補照片都找得到這筆
+                    env.QUEUE.put(`fixflow:last:${customerUserId}`, JSON.stringify(open), {
+                      expirationTtl: QUEUE_TTL_SECONDS,
+                    }),
+                  ]);
+                } else {
+                  await env.QUEUE.put(`fixflow:last:${customerUserId}`, JSON.stringify({
+                    ...caseInfo, status: "已聯絡",
+                  }), { expirationTtl: QUEUE_TTL_SECONDS });
                 }
               }
             }
@@ -751,51 +788,132 @@ export async function handleRequest(request, env, fetchImpl = fetch) {
         await markPending(env);
         continue;
       }
-      // FixFlow 傳照片附案件：有未結案件的 1:1 圖片才收；無案件維持原行為（不收）
+      // FixFlow 傳照片：1:1 圖片在任何狀態都要秒回確認，不准無聲消失
+      // （2026-12-28 FF-004 已聯絡後直接傳照片沒回覆教訓：舊版只認
+      // fixflow:open，案件結案後 open 被刪，照片就被 continue 丟掉）。
+      // 有未結或最近案件（已聯絡/已關閉）→ 附到該案件；完全沒案件 →
+      // 先留著照片並引導描述狀況，開新案時自動附上。群組圖片不進這裡
+      // （source 非 user），維持非 @ 丟棄規則。
       if (event && event.type === "message" && event.message && event.message.type === "image"
           && event.source && event.source.type === "user" && event.source.userId) {
         const imgUserId = event.source.userId;
         const openKey = `fixflow:open:${imgUserId}`;
+        const lastKey = `fixflow:last:${imgUserId}`;
+        const pendingPhotosKey = `fixflow:pending-photos:${imgUserId}`;
         const dedupId = event.webhookEventId || event.message.id;
         const seenKey = dedupId ? `fixflow:seen:${dedupId}` : null;
-        const [openRaw, seenRaw] = await Promise.all([
+        const [openRaw, lastRaw, pendingRaw, seenRaw, ownerId] = await Promise.all([
           env.QUEUE.get(openKey).catch(() => null),
+          env.QUEUE.get(lastKey).catch(() => null),
+          env.QUEUE.get(pendingPhotosKey).catch(() => null),
           seenKey ? env.QUEUE.get(seenKey).catch(() => null) : Promise.resolve(null),
+          env.QUEUE.get(FIXFLOW_OWNER_KEY).catch(() => null),
         ]);
-        let open = null;
-        try { open = JSON.parse(openRaw || "null"); } catch { open = null; }
-        if (!open || seenRaw === "1") continue;
+        const parse = (raw) => { try { return JSON.parse(raw || "null"); } catch { return null; } };
+        const open = parse(openRaw);
+        const last = parse(lastRaw);
+        const target = (open && open.leadId) ? open : (last && last.leadId ? last : null);
+        accepted++;
+        if (seenRaw === "1") {
+          // 重送去重：不重複附案/進佇列，但仍秒回確認，不讓客戶以為沒收到
+          const replyResult = await sendReplyDetailed(fetchImpl, env, event.replyToken,
+            `📷 這張照片已經收到了${target ? `，有附在案件 ${target.leadId} 裡` : ""}，不用重傳。`,
+            fixflowQuickReply([]));
+          await appendDiag(env, {
+            ts: new Date().toISOString(), leadId: target ? target.leadId : null,
+            isNew: false, photo: true, dedup: true,
+            reply: { ok: replyResult.ok, status: replyResult.status, error: replyResult.error, attempts: replyResult.attempts },
+          });
+          continue;
+        }
         const photo = { messageId: event.message.id || null, timestamp: event.timestamp || Date.now() };
-        const photos = [...(open.photos || []), photo];
-        const missing = fixflowMissing(open.info || {});
+        if (!target) {
+          // 完全沒案件：照片先留著，引導描述狀況或點按鈕開案，開案自動附上
+          const pending = Array.isArray(parse(pendingRaw)) ? parse(pendingRaw) : [];
+          const pendingPhotos = [...pending, photo].slice(-10);
+          await env.QUEUE.put(pendingPhotosKey, JSON.stringify(pendingPhotos), {
+            expirationTtl: QUEUE_TTL_SECONDS,
+          }).catch(() => {});
+          const replyResult = await sendReplyDetailed(fetchImpl, env, event.replyToken,
+            `📷 照片收到了，先幫你留著（共 ${pendingPhotos.length} 張）。`
+            + "還沒有案件紀錄，麻煩直接描述門的狀況（例如「自動門門不開」），"
+            + "或點下面按鈕開始登記，我會把照片附到新案件。",
+            fixflowQuickReply([]));
+          let fallbackResult = { ok: false, status: 0, error: "not-needed", attempts: 0 };
+          if (!replyResult.ok) {
+            fallbackResult = await sendPushDetailed(fetchImpl, env, imgUserId,
+              "📷 照片收到了，先幫你留著。麻煩直接描述門的狀況（例如「自動門門不開」），我會把照片附到新案件。",
+              fixflowQuickReply([]));
+          }
+          await Promise.all([
+            seenKey ? env.QUEUE.put(seenKey, "1", { expirationTtl: QUEUE_TTL_SECONDS }).catch(() => {}) : Promise.resolve(),
+            appendDiag(env, {
+              ts: new Date().toISOString(), leadId: null, isNew: false, photo: true, noCase: true,
+              reply: { ok: replyResult.ok, status: replyResult.status, error: replyResult.error, attempts: replyResult.attempts },
+              fallbackPush: { ok: fallbackResult.ok, status: fallbackResult.status, error: fallbackResult.error, attempts: fallbackResult.attempts },
+            }),
+          ]);
+          continue;
+        }
+        const photos = [...(target.photos || []), photo];
+        const missing = fixflowMissing(target.info || {});
         const record = {
           type: "fixflow_photo",
-          text: `【FixFlow 照片 ${open.leadId}】客戶已傳照片（第 ${photos.length} 張，messageId=${photo.messageId || "未知"}），請在 Sheet 案件備註客戶已傳照片。`,
+          text: `【FixFlow 照片 ${target.leadId}】客戶已傳照片（第 ${photos.length} 張，messageId=${photo.messageId || "未知"}），請在 Sheet 案件備註客戶已傳照片共 ${photos.length} 張。`,
           userId: imgUserId,
           sourceType: "user",
           replyToken: event.replyToken || null,
           timestamp: event.timestamp || null,
           messageId: photo.messageId,
           fixflow: {
-            leadId: open.leadId, isNew: false, category: open.category || "自動門維修",
-            urgency: open.urgency || "medium", emergency: Boolean(open.emergency),
-            ...(open.info || {}), missing, photos, photoCount: photos.length,
-            createdAt: open.createdAt || null,
+            leadId: target.leadId, isNew: false, category: target.category || "自動門維修",
+            urgency: target.urgency || "medium", emergency: Boolean(target.emergency),
+            ...(target.info || {}), missing, photos, photoCount: photos.length,
+            status: target.status || "待處理",
+            createdAt: target.createdAt || null,
           },
         };
+        // 佇列先寫再投遞：照片紀錄不因 LINE API 卡住消失，背景 Sheet 同步張數
         await env.QUEUE.put(queueKey(event), JSON.stringify(record), { expirationTtl: QUEUE_TTL_SECONDS });
-        accepted++;
         await markPending(env);
-        const replyResult = await sendReplyDetailed(fetchImpl, env, event.replyToken,
-          `📷 照片收到了，已附到案件 ${open.leadId}（第 ${photos.length} 張），師傅會先看照片判斷。`
-          + (missing.length ? `還缺：${missing.join("、")}，直接回我就行。` : "資料齊了，店家確認後會跟你聯絡。"),
-          fixflowQuickReply(missing));
+        // 老闆通知額度原則：案件還在進行中補照片只走背景同步（老闆已收過
+        // 新案/齊全通知）；已聯絡/已關閉後補照片代表客戶有新資訊，推一則
+        // 提醒，每案只推第一次，之後照片只同步 Sheet，避免連傳洗版扣額度。
+        const settled = target.status === "已聯絡" || target.status === "已關閉" || !open;
+        const shouldNotifyOwner = settled && !target.photoOwnerNotified && Boolean(ownerId);
+        const replyText = `📷 照片收到了，已附到案件 ${target.leadId}（第 ${photos.length} 張），師傅會先看照片判斷。`
+          + (missing.length ? `還缺：${missing.join("、")}，直接回我就行。` : "資料齊了，店家確認後會跟你聯絡。");
+        const [replyResult, ownerResult] = await Promise.all([
+          sendReplyDetailed(fetchImpl, env, event.replyToken, replyText, fixflowQuickReply(missing)),
+          shouldNotifyOwner
+            ? sendPushDetailed(fetchImpl, env, ownerId,
+              `📷【FixFlow 補照片】案件 ${target.leadId} 客戶補傳照片（共 ${photos.length} 張，狀態：${target.status || "最近案件"}），照片在 LINE 對話裡，案件表會同步張數。`)
+            : Promise.resolve({ ok: false, status: 0, error: "not-notified", attempts: 0 }),
+        ]);
+        let fallbackResult = { ok: false, status: 0, error: "not-needed", attempts: 0 };
+        if (!replyResult.ok) {
+          fallbackResult = await sendPushDetailed(fetchImpl, env, imgUserId, replyText, fixflowQuickReply(missing));
+        }
+        const updated = {
+          ...target, photos,
+          photoOwnerNotified: Boolean(target.photoOwnerNotified) || ownerResult.ok,
+        };
         await Promise.all([
-          env.QUEUE.put(openKey, JSON.stringify({ ...open, photos }), { expirationTtl: QUEUE_TTL_SECONDS }).catch(() => {}),
+          open && open.leadId === target.leadId
+            ? env.QUEUE.put(openKey, JSON.stringify(updated), { expirationTtl: QUEUE_TTL_SECONDS }).catch(() => {})
+            : Promise.resolve(),
+          env.QUEUE.put(lastKey, JSON.stringify(updated), { expirationTtl: QUEUE_TTL_SECONDS }).catch(() => {}),
+          env.QUEUE.put(`fixflow:case:${target.leadId}`, JSON.stringify({
+            leadId: target.leadId, customerUserId: imgUserId,
+            status: target.status || "待處理", createdAt: target.createdAt || null,
+            photoCount: photos.length,
+          }), { expirationTtl: QUEUE_TTL_SECONDS }).catch(() => {}),
           seenKey ? env.QUEUE.put(seenKey, "1", { expirationTtl: QUEUE_TTL_SECONDS }).catch(() => {}) : Promise.resolve(),
           appendDiag(env, {
-            ts: new Date().toISOString(), leadId: open.leadId, isNew: false, photo: true,
+            ts: new Date().toISOString(), leadId: target.leadId, isNew: false, photo: true,
             reply: { ok: replyResult.ok, status: replyResult.status, error: replyResult.error, attempts: replyResult.attempts },
+            ownerPush: { ok: ownerResult.ok, status: ownerResult.status, error: ownerResult.error, attempts: ownerResult.attempts },
+            fallbackPush: { ok: fallbackResult.ok, status: fallbackResult.status, error: fallbackResult.error, attempts: fallbackResult.attempts },
           }),
         ]);
         continue;
@@ -814,11 +932,13 @@ export async function handleRequest(request, env, fetchImpl = fetch) {
         const stamp = taipeiDateStamp(event.timestamp);
         const seqKey = `fixflow:seq:${stamp}`;
         // KV 讀取平行化：reply token 有時效，秒回前少做循序 KV 操作
-        const [openRaw, seenRaw, seqRaw, shopPhoneRaw] = await Promise.all([
+        const pendingPhotosKey = `fixflow:pending-photos:${src.userId}`;
+        const [openRaw, seenRaw, seqRaw, shopPhoneRaw, pendingPhotosRaw] = await Promise.all([
           env.QUEUE.get(openKey).catch(() => null),
           seenKey ? env.QUEUE.get(seenKey).catch(() => null) : Promise.resolve(null),
           env.QUEUE.get(seqKey).catch(() => null),
           env.QUEUE.get(FIXFLOW_SHOP_PHONE_KEY).catch(() => null),
+          env.QUEUE.get(pendingPhotosKey).catch(() => null),
         ]);
         const shopPhone = shopPhoneRaw || FIXFLOW_DEFAULT_SHOP_PHONE;
         let open = null;
@@ -828,7 +948,11 @@ export async function handleRequest(request, env, fetchImpl = fetch) {
           if (seenRaw === "1") continue; // 已完整處理過的重送才跳過
           const isNew = !open || wantsNew;
           let leadId, mergedInfo, allMessages, createdAt;
-          const photos = isNew ? [] : (open.photos || []);
+          // 開案前先傳的照片（無案件時留著的）自動附到新案件
+          let pendingPhotos = [];
+          try { pendingPhotos = JSON.parse(pendingPhotosRaw || "[]"); } catch { pendingPhotos = []; }
+          if (!Array.isArray(pendingPhotos)) pendingPhotos = [];
+          const photos = isNew ? pendingPhotos : (open.photos || []);
           if (isNew) {
             const seq = (parseInt(seqRaw || "0", 10) || 0) + 1;
             await env.QUEUE.put(seqKey, String(seq), { expirationTtl: 2 * QUEUE_TTL_SECONDS });
@@ -918,7 +1042,18 @@ export async function handleRequest(request, env, fetchImpl = fetch) {
               leadId, createdAt, info: mergedInfo, messages: allMessages, photos,
               category: cls.category, urgency: cls.urgency, emergency: cls.emergency,
               status: record.fixflow.status,
+              photoOwnerNotified: isNew ? false : Boolean(open.photoOwnerNotified),
             }), { expirationTtl: QUEUE_TTL_SECONDS }).catch(() => {}),
+            // 最近案件同步：結案後補照片仍附得到這筆
+            env.QUEUE.put(`fixflow:last:${src.userId}`, JSON.stringify({
+              leadId, createdAt, info: mergedInfo, messages: allMessages, photos,
+              category: cls.category, urgency: cls.urgency, emergency: cls.emergency,
+              status: record.fixflow.status,
+              photoOwnerNotified: isNew ? false : Boolean(open.photoOwnerNotified),
+            }), { expirationTtl: QUEUE_TTL_SECONDS }).catch(() => {}),
+            isNew && pendingPhotos.length
+              ? env.QUEUE.delete(pendingPhotosKey).catch(() => {})
+              : Promise.resolve(),
             env.QUEUE.put(`fixflow:case:${leadId}`, JSON.stringify({
               leadId, customerUserId: src.userId, status: record.fixflow.status, createdAt,
             }), { expirationTtl: QUEUE_TTL_SECONDS }).catch(() => {}),

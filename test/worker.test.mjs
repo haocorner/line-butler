@@ -159,7 +159,7 @@ test("/push：需 Bearer，呼叫 LINE push API 並回傳結果", async () => {
 test("/health：免授權回 ok，不洩漏設定", async () => {
   const res = await handleRequest(new Request("https://w/health"), mockEnv(mockKV()));
   assert.equal(res.status, 200);
-  assert.deepEqual(await res.json(), { ok: true, fixflow: "demo-autodoor-ui-2026-12-28" });
+  assert.deepEqual(await res.json(), { ok: true, fixflow: "demo-autodoor-photo-2026-12-28" });
 });
 
 test("/queue：沒訊息時不呼叫 KV list（省免費額度）；ack 不撤旗標、旗標夠舊才撤", async () => {
@@ -745,24 +745,91 @@ test("介面：老闆點已聯絡更新狀態進佇列；客戶點傳照片引�
   assert.match(JSON.parse(rp.calls[0].opts.body).messages[0].text, /照片傳給我/);
 });
 
-test("介面：有未結案件傳照片附案秒回；無案件圖片不收；重送去重", async () => {
+test("照片：有未結案件直接傳附案秒回；重送去重仍回確認不重複附案", async () => {
   const kv = mockKV();
   const env = mockEnv(kv);
   const img = (id) => ({ type: "message", timestamp: 1797660004000, replyToken: "rt-img-" + id,
     webhookEventId: "evt-" + id,
     source: { type: "user", userId: "U123" }, message: { id, type: "image" } });
-  const r0 = await postWebhook(env, [img("img0")]);
-  assert.equal(r0.body.accepted, 0);
-  assert.equal(r0.calls.length, 0);
   await postWebhook(env, [textEvent({ text: "自動門門卡住", id: "ui4a" })]);
   const r1 = await postWebhook(env, [img("img1")]);
   assert.equal(r1.body.accepted, 1);
-  assert.match(JSON.parse(r1.calls[0].opts.body).messages[0].text, /照片收到了/);
+  assert.match(JSON.parse(r1.calls[0].opts.body).messages[0].text, /照片收到了，已附到案件/);
   const photoRec = queueRecords(kv).find((x) => x.type === "fixflow_photo");
   assert.equal(photoRec.fixflow.photoCount, 1);
   assert.equal(JSON.parse(kv.store.get("fixflow:open:U123")).photos.length, 1);
   const r2 = await postWebhook(env, [img("img1")]);
-  assert.equal(r2.body.accepted, 0);
+  assert.equal(r2.body.accepted, 1);
+  assert.match(JSON.parse(r2.calls[0].opts.body).messages[0].text, /已經收到了/);
+  assert.equal(queueRecords(kv).filter((x) => x.type === "fixflow_photo").length, 1);
+  assert.equal(JSON.parse(kv.store.get("fixflow:open:U123")).photos.length, 1);
+});
+
+test("照片：已聯絡後直接傳附到案件秒回＋老闆推一次；第二張不重推", async () => {
+  const kv = mockKV();
+  kv.store.set("fixflow:owner", "U-owner");
+  const env = mockEnv(kv);
+  const img = (id) => ({ type: "message", timestamp: 1797660005000, replyToken: "rt-img-" + id,
+    webhookEventId: "evt-" + id,
+    source: { type: "user", userId: "U123" }, message: { id, type: "image" } });
+  await postWebhook(env, [textEvent({ text: "自動門門卡住 泰山門市 台中市北屯區 0912345678 明天下午方便", id: "ph1a" })]);
+  const leadId = queueRecords(kv)[0].fixflow.leadId;
+  await postWebhook(env, [{ type: "postback", timestamp: 1797660005100, replyToken: "rt-owner",
+    source: { type: "user", userId: "U-owner" },
+    postback: { data: `action=fixflow_contacted&id=${leadId}` } }]);
+  assert.equal(JSON.parse(kv.store.get("fixflow:open:U123")).status, "已聯絡");
+  // 沒先點「傳照片」按鈕、直接傳圖（FF-004 實測情境）
+  const r1 = await postWebhook(env, [img("img-c1")]);
+  assert.equal(r1.body.accepted, 1);
+  const reply = r1.calls.find((c) => c.url.includes("/reply"));
+  assert.match(JSON.parse(reply.opts.body).messages[0].text, new RegExp(`照片收到了，已附到案件 ${leadId}`));
+  const ownerPushes = r1.calls.filter((c) => c.url.includes("/push")
+    && JSON.parse(c.opts.body).to === "U-owner");
+  assert.equal(ownerPushes.length, 1);
+  assert.match(JSON.parse(ownerPushes[0].opts.body).messages[0].text, /補照片/);
+  const photoRec = queueRecords(kv).find((x) => x.type === "fixflow_photo");
+  assert.equal(photoRec.fixflow.photoCount, 1);
+  assert.equal(photoRec.fixflow.status, "已聯絡");
+  const r2 = await postWebhook(env, [img("img-c2")]);
+  assert.match(JSON.parse(r2.calls.find((c) => c.url.includes("/reply")).opts.body).messages[0].text, /第 2 張/);
+  assert.equal(r2.calls.filter((c) => c.url.includes("/push")).length, 0);
+});
+
+test("照片：已關閉案件傳照片附到最近案件；無案件先留著開案自動附上；群組圖片丟棄", async () => {
+  const kv = mockKV();
+  kv.store.set("fixflow:owner", "U-owner");
+  const env = mockEnv(kv);
+  const img = (id, source = { type: "user", userId: "U123" }) => ({
+    type: "message", timestamp: 1797660006000, replyToken: "rt-img-" + id,
+    webhookEventId: "evt-" + id, source, message: { id, type: "image" } });
+  // 無案件：秒回說明＋照片留著
+  const r0 = await postWebhook(env, [img("img-n0")]);
+  assert.equal(r0.body.accepted, 1);
+  assert.match(JSON.parse(r0.calls[0].opts.body).messages[0].text, /照片收到了，先幫你留著/);
+  assert.equal(JSON.parse(kv.store.get("fixflow:pending-photos:U123")).length, 1);
+  // 開案自動附上先傳的照片
+  await postWebhook(env, [textEvent({ text: "自動門門卡住", id: "ph2a" })]);
+  const leadId = queueRecords(kv).find((x) => x.type === "fixflow").fixflow.leadId;
+  assert.equal(queueRecords(kv).find((x) => x.type === "fixflow").fixflow.photoCount, 1);
+  assert.equal(kv.store.has("fixflow:pending-photos:U123"), false);
+  // 結案後 open 刪除、last 保留，傳照片仍附到最近案件
+  const close = await handleRequest(new Request("https://w/fixflow/close", {
+    method: "POST",
+    headers: { "Content-Type": "application/json", Authorization: `Bearer ${QUEUE_TOKEN}` },
+    body: JSON.stringify({ userId: "U123" }),
+  }), env, async () => new Response("{}", { status: 200 }));
+  assert.equal((await close.json()).ok, true);
+  assert.equal(kv.store.has("fixflow:open:U123"), false);
+  assert.equal(JSON.parse(kv.store.get("fixflow:last:U123")).status, "已關閉");
+  const r1 = await postWebhook(env, [img("img-closed")]);
+  assert.equal(r1.body.accepted, 1);
+  assert.match(JSON.parse(r1.calls.find((c) => c.url.includes("/reply")).opts.body).messages[0].text,
+    new RegExp(`照片收到了，已附到案件 ${leadId}（第 2 張）`));
+  assert.equal(queueRecords(kv).filter((x) => x.type === "fixflow_photo").length, 1);
+  // 群組圖片（非 @）維持丟棄、不回覆
+  const rg = await postWebhook(env, [img("img-group", { type: "group", groupId: "G123", userId: "U123" })]);
+  assert.equal(rg.body.accepted, 0);
+  assert.equal(rg.calls.length, 0);
 });
 
 test("介面：Flex 被拒退純文字（客戶 reply 與老闆 push）", async () => {
