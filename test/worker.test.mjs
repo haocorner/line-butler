@@ -28,6 +28,7 @@ function mockEnv(kv) {
     LINE_CHANNEL_SECRET: SECRET,
     LINE_CHANNEL_ACCESS_TOKEN: "test-access-token",
     QUEUE_TOKEN,
+    FIXFLOW_RETRY_DELAY_MS: "10",
   };
 }
 
@@ -159,7 +160,7 @@ test("/push：需 Bearer，呼叫 LINE push API 並回傳結果", async () => {
 test("/health：免授權回 ok，不洩漏設定", async () => {
   const res = await handleRequest(new Request("https://w/health"), mockEnv(mockKV()));
   assert.equal(res.status, 200);
-  assert.deepEqual(await res.json(), { ok: true, fixflow: "demo-autodoor-richmenu-2026-12-28" });
+  assert.deepEqual(await res.json(), { ok: true, fixflow: "demo-autodoor-fastdeliver-2026-12-28" });
 });
 
 test("/queue：沒訊息時不呼叫 KV list（省免費額度）；ack 不撤旗標、旗標夠舊才撤", async () => {
@@ -870,15 +871,16 @@ test("介面：Flex 被拒退純文字（客戶 reply 與老闆 push）", async 
 
 test("FixFlow 手動模式韌性：投遞走 waitUntil，webhook 先回 200、diag 背景必寫", async () => {
   const kv = mockKV();
-  const env = mockEnv(kv);
+  const env = { ...mockEnv(kv), FIXFLOW_RETRY_DELAY_MS: "10" };
   await kv.put("fixflow:owner", "U-owner");
   const body = JSON.stringify({ destination: "Uxxx", events: [
     textEvent({ text: "新案件，自動門門卡住", id: "ff-manual-1" }),
   ] });
-  let releaseFetch;
+  const releasers = [];
   const fetchImpl = (url, opts) => new Promise((resolve) => {
-    releaseFetch = () => resolve(new Response("{}", { status: 200 }));
+    releasers.push(() => resolve(new Response("{}", { status: 200 })));
   });
+  const releaseFetch = () => { while (releasers.length) releasers.shift()(); };
   const background = [];
   const ctx = { waitUntil: (p) => background.push(p) };
   const req = new Request("https://worker.example/webhook", {
@@ -891,8 +893,8 @@ test("FixFlow 手動模式韌性：投遞走 waitUntil，webhook 先回 200、di
   assert.equal(background.length, 1);
   // 案件已落地、投遞 pending
   assert.equal(queueRecords(kv)[0].fixflow.delivery, "pending");
-  releaseFetch();
-  await Promise.all(background);
+  const releaseTimer = setInterval(releaseFetch, 20);
+  try { await Promise.all(background); } finally { clearInterval(releaseTimer); }
   const diag = JSON.parse(kv.store.get("fixflow:diag"));
   assert.equal(diag.length, 1);
   assert.equal(diag[0].reply.ok, true);
@@ -1295,4 +1297,72 @@ test("圖文選單端點：授權＋建選單→上傳圖→設預設→查詢�
   }), env, fetchImpl);
   const statusBody = await status.json();
   assert.equal(statusBody.defaultRichMenuId, "richmenu-test-1");
+});
+
+test("FixFlow 快速投遞：狀態 KV 寫入卡住不擋投遞、waitUntil 立即註冊（FF-009）", async () => {
+  const kv = mockKV();
+  const env = mockEnv(kv);
+  await kv.put("fixflow:owner", "U-owner");
+  // open/last/索引寫入永遠卡住，模擬 KV 慢寫入拖長同步段
+  const origPut = kv.put.bind(kv);
+  kv.put = async (k, v) => {
+    if (k.startsWith("fixflow:open:") || k.startsWith("fixflow:last:") || k.startsWith("fixflow:case:")) {
+      return new Promise(() => {});
+    }
+    return origPut(k, v);
+  };
+  const body = JSON.stringify({ destination: "Uxxx", events: [
+    textEvent({ text: "新案件，自動門門卡住", id: "ff-fast-1" }),
+  ] });
+  const calls = [];
+  const fetchImpl = async (url, opts) => { calls.push({ url, opts }); return new Response("{}", { status: 200 }); };
+  const background = [];
+  let waitUntilAtResponse = 0;
+  const ctx = { waitUntil: (p) => background.push(p) };
+  const req = new Request("https://worker.example/webhook", {
+    method: "POST",
+    headers: { "Content-Type": "application/json", "X-Line-Signature": sign(body) },
+    body,
+  });
+  const res = await Promise.race([
+    handleRequest(req, env, fetchImpl, ctx),
+    new Promise((_, reject) => setTimeout(() => reject(new Error("webhook 被狀態寫入拖住")), 3000)),
+  ]);
+  waitUntilAtResponse = background.length;
+  assert.equal(res.status, 200);
+  assert.ok(waitUntilAtResponse >= 1); // 回應前已註冊 waitUntil，LINE 斷線不取消投遞
+  // 投遞已開始（reply 已呼叫），不等狀態寫入
+  await new Promise((r) => setTimeout(r, 50));
+  assert.ok(calls.some((c) => c.url.includes("/reply")));
+  assert.ok(calls.some((c) => c.url.includes("/push"))); // 老闆通知
+});
+
+test("FixFlow 第一次投遞失敗：同 waitUntil 內快速重試 push，不等 poller 補送", async () => {
+  const kv = mockKV();
+  const env = { ...mockEnv(kv), FIXFLOW_RETRY_DELAY_MS: "10" };
+  await kv.put("fixflow:owner", "U-owner");
+  const body = JSON.stringify({ destination: "Uxxx", events: [
+    textEvent({ text: "新案件，自動門門卡住", id: "ff-fast-2" }),
+  ] });
+  let n = 0;
+  const fetchImpl = async () => {
+    n++;
+    if (n <= 3) throw new Error("network down"); // reply+fallback+owner 第一次全失敗
+    return new Response("{}", { status: 200 });
+  };
+  const req = new Request("https://worker.example/webhook", {
+    method: "POST",
+    headers: { "Content-Type": "application/json", "X-Line-Signature": sign(body) },
+    body,
+  });
+  const res = await handleRequest(req, env, fetchImpl);
+  assert.equal(res.status, 200);
+  const rec = queueRecords(kv)[0];
+  assert.equal(rec.fixflow.delivery, "delivered"); // 快速重試救回，不標 failed 等補送
+  assert.equal(rec.fixflow.replyDelivered, true);
+  assert.equal(rec.fixflow.ownerNotified, true);
+  const diag = JSON.parse(kv.store.get("fixflow:diag"));
+  assert.equal(diag.length, 1);
+  assert.equal(diag[0].redeliver, false);
+  assert.ok(typeof diag[0].durationMs === "number");
 });
