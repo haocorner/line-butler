@@ -160,7 +160,7 @@ test("/push：需 Bearer，呼叫 LINE push API 並回傳結果", async () => {
 test("/health：免授權回 ok，不洩漏設定", async () => {
   const res = await handleRequest(new Request("https://w/health"), mockEnv(mockKV()));
   assert.equal(res.status, 200);
-  assert.deepEqual(await res.json(), { ok: true, fixflow: "module-shopconfig-2026-12-28" });
+  assert.deepEqual(await res.json(), { ok: true, fixflow: "module-aitest-2026-12-28" });
 });
 
 test("/queue：沒訊息時不呼叫 KV list（省免費額度）；ack 不撤旗標、旗標夠舊才撤", async () => {
@@ -1960,7 +1960,7 @@ test("模組化：老闆綁定碼、歡迎訊息、位置併案、狀態總覽�
   // 狀態總覽不含秘密
   const st = await (await handleRequest(new Request("https://w/fixflow/status", auth), env)).json();
   assert.equal(st.ownerBound, true);
-  assert.equal(st.module.version, "module-shopconfig-2026-12-28");
+  assert.equal(st.module.version, "module-aitest-2026-12-28");
   assert.doesNotMatch(JSON.stringify(st), new RegExp(QUEUE_TOKEN));
   // 案件頁安全標頭
   kv.store.set("fixflow:casesToken", "tok123");
