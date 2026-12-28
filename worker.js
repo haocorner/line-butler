@@ -857,25 +857,27 @@ async function storeFixflowCase(env, caseInfo) {
 }
 
 export async function loadFixflowCases(env) {
+  // D1 與 KV 合併（同 leadId 以 D1 為準）：D1 上線前的舊案件在 KV，
+  // 只讀 D1 會漏舊案；KV 索引也持續同步，兩邊互為備援。
+  const byId = new Map();
+  const listed = await env.QUEUE.list({ prefix: "fixflow:case:" }).catch(() => ({ keys: [] }));
+  for (const { name } of listed.keys || []) {
+    const raw = await env.QUEUE.get(name).catch(() => null);
+    if (!raw) continue;
+    try { const c = JSON.parse(raw); if (c.leadId) byId.set(c.leadId, c); } catch { /* 壞紀錄跳過 */ }
+  }
   if (env.DB) {
     try {
       await d1EnsureSchema(env);
       const { results } = await env.DB.prepare(
         "SELECT data FROM fixflow_cases ORDER BY created_at DESC LIMIT 500",
       ).all();
-      const cases = (results || []).map((r) => { try { return JSON.parse(r.data); } catch { return null; } })
-        .filter(Boolean);
-      if (cases.length) return cases;
-    } catch { /* 落到 KV */ }
+      for (const r of results || []) {
+        try { const c = JSON.parse(r.data); if (c.leadId) byId.set(c.leadId, c); } catch { /* 跳過 */ }
+      }
+    } catch { /* D1 掛了用 KV */ }
   }
-  const listed = await env.QUEUE.list({ prefix: "fixflow:case:" }).catch(() => ({ keys: [] }));
-  const cases = [];
-  for (const { name } of listed.keys || []) {
-    const raw = await env.QUEUE.get(name).catch(() => null);
-    if (!raw) continue;
-    try { cases.push(JSON.parse(raw)); } catch { /* 壞紀錄跳過 */ }
-  }
-  return cases.sort((a, b) => (b.createdAt || 0) - (a.createdAt || 0));
+  return [...byId.values()].sort((a, b) => (b.createdAt || 0) - (a.createdAt || 0));
 }
 
 // AI 潤飾（選配）：有 key 才呼叫 OpenAI 相容 API；任何失敗回 null 用規則版。
@@ -1035,7 +1037,7 @@ export function fixflowCasesPage(cases, { status = "", q = "", token = "" } = {}
       <div class="row"><span class="lead">${escapeHtml(c.leadId)}</span>
       <span class="badge" style="background:${statusColor[c.status] || "#666"}">${escapeHtml(c.status || "待處理")}</span></div>
       <div class="cat">${escapeHtml(c.category || "")}${c.emergency ? "　🚨緊急" : c.urgency === "high" ? "　🔴急" : ""}　<span class="time">${escapeHtml(taipeiTimeText(c.createdAt))}</span></div>
-      <p class="summary">${escapeHtml(c.summary || "")}</p>
+      <p class="summary">${escapeHtml(c.summary || fixflowRuleSummary(c))}</p>
       ${info.company ? `<div class="line">🏢 ${escapeHtml(info.company)}</div>` : ""}
       ${info.area ? `<div class="line">📍 ${escapeHtml(info.area)}</div>` : ""}
       ${info.preferredTime ? `<div class="line">🕐 ${escapeHtml(info.preferredTime)}</div>` : ""}
