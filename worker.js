@@ -79,29 +79,32 @@ export function toQueueRecord(event) {
 }
 
 
-// ---------- FixFlow AI 示範版（2026-12-28） ----------
-// 1:1 維修訊息 → 秒回確認＋追問缺資訊（reply 不扣額度）→ 進佇列由 agent
-// 分類/寫 Sheet/Email 老闆/push 一次確認。AI 不報價、不承諾到府時間。
+// ---------- FixFlow AI 示範版（2026-12-28，自動門業） ----------
+// 1:1 自動門訊息 → 秒回確認＋追問缺資訊（reply 不扣額度）→ 進佇列由 agent
+// 分類/寫 Sheet/Email 老闆/push 一次確認。AI 不報價、不承諾到場時間。
 // 案件狀態存 KV fixflow:open:<userId>（TTL 24h），補充訊息併同一案；
 // fixflow:seen:<eventId> 去重；fixflow:seq:<日期> 案件序號。
 // 這些內部 key 不進 /queue 清單（isInternalKey 過濾），不影響原管家佇列。
+// 關鍵字不用太泛的單字「門」，避免一般訊息誤判。
 export const FIXFLOW_KEYWORDS = [
-  "冷氣", "空調", "水電", "漏水", "水管", "馬桶", "熱水器", "維修", "修理",
-  "不冷", "不通", "跳電", "漏電", "冒煙", "瓦斯味", "淹水", "沒水", "沒電",
-  "電燈", "插座", "水龍頭", "排水", "堵塞", "清洗冷氣", "裝冷氣", "移機",
+  "自動門", "感應門", "電動門", "鐵捲門", "捲門", "車庫門", "門弓器", "地鉸鏈",
+  "遙控器沒反應", "感應不到", "門卡住", "門不開", "門不關", "門異音", "門馬達",
+  "刷卡門禁", "門禁", "門感應", "門片", "裝門", "換門", "維修", "修理",
 ];
 export const FIXFLOW_EMERGENCY = {
-  "冒煙": "先關掉總電源、不要碰冒煙的設備，離開現場到安全的地方；有火勢直接打 119。",
-  "漏電": "先關掉總電源、不要碰漏電的設備和積水，離開現場到安全的地方。",
-  "瓦斯味": "先開窗通風、不要開關任何電器或點火，離開現場到安全處，必要時打 119 或瓦斯公司緊急專線。",
-  "淹水": "先關水源總開關；水位接近插座時也關總電源，不要站在積水裡碰電器。",
+  "夾到人": "先切掉門的電源、不要硬拉門片；有人受傷先打 119，並讓傷者離開門的作動範圍。",
+  "門掉下來": "先切掉門的電源、不要靠近或扶門片，清空門下方和周圍；有人受傷打 119。",
+  "門失控": "先切掉門的電源、不要站在門的作動範圍內，也不要硬拉門片。",
+  "冒煙": "先切掉門的電源、不要碰冒煙的馬達或控制箱，離開現場到安全的地方；有火勢直接打 119。",
+  "漏電": "先切掉門的電源、不要碰門體和控制箱，離開現場到安全的地方。",
 };
 
 export function isFixflowText(text) {
   if (typeof text !== "string") return false;
   const t = text.trim();
   if (t.startsWith("維修")) return true;
-  return FIXFLOW_KEYWORDS.some((k) => t.includes(k));
+  return FIXFLOW_KEYWORDS.some((k) => t.includes(k)) ||
+    Object.keys(FIXFLOW_EMERGENCY).some((k) => t.includes(k));
 }
 
 export function classifyFixflow(text) {
@@ -110,10 +113,10 @@ export function classifyFixflow(text) {
   if (emergencyKey) {
     return { category: "緊急", urgency: "high", emergency: true, safety: FIXFLOW_EMERGENCY[emergencyKey] };
   }
-  let category = "居家維修";
-  if (/冷氣|空調|不冷|移機/.test(t)) category = "冷氣";
-  else if (/水電|漏水|水管|馬桶|熱水器|跳電|沒水|沒電|電燈|插座|水龍頭|排水|堵塞|不通/.test(t)) category = "水電";
-  const urgency = /漏水|跳電|沒水|沒電|不通/.test(t) ? "high" : "medium";
+  let category = "自動門維修";
+  if (/新裝|安裝|估價|報價|換新|新門|裝門|換門/.test(t)) category = "新裝估價";
+  else if (/保養|維護|定期檢查|上油/.test(t)) category = "保養維護";
+  const urgency = /門不開|門不關|門卡住|感應不到|遙控器沒反應/.test(t) ? "high" : "medium";
   return { category, urgency, emergency: false, safety: "" };
 }
 
@@ -127,15 +130,21 @@ export function extractFixflowInfo(text) {
     /((?:今天|明天|後天|下週[一二三四五六日天]|週[一二三四五六日天])\s*(?:早上|上午|中午|下午|晚上|傍晚)?\s*(?:\d{1,2}\s*點(?:半|\d{1,2}分)?)?|(?:早上|上午|中午|下午|晚上|傍晚)\s*(?:\d{1,2}\s*點(?:半|\d{1,2}分)?)?|\d{1,2}\s*點(?:半|\d{1,2}分)?)/,
   );
   const preferredTime = timeMatch ? timeMatch[1].replace(/\s+/g, "") : "";
+  const doorTypeMatch = t.match(/自動門|感應門|電動門|鐵捲門|車庫門|捲門/);
+  const symptomMatch = t.match(/感應不到|遙控器沒反應|門不開|門不關|門卡住|門異音|不開|不關|卡住|異音|沒反應/);
   return {
     phone: phoneMatch ? phoneMatch[0].replace(/[-\s]/g, "") : "",
     area: areaMatch ? areaMatch[1].replace(/\s+/g, "") : "",
     preferredTime,
+    doorType: doorTypeMatch ? doorTypeMatch[0] : "",
+    symptom: symptomMatch ? symptomMatch[0] : "",
   };
 }
 
 export function fixflowMissing(info) {
   const missing = [];
+  if (!info.doorType) missing.push("門的種類（自動門/鐵捲門/車庫門）");
+  if (!info.symptom) missing.push("門的狀況（不開/不關/卡住/異音）");
   if (!info.area) missing.push("所在區域");
   if (!info.phone) missing.push("聯絡電話");
   if (!info.preferredTime) missing.push("方便聯絡的時間");
@@ -146,7 +155,7 @@ export function fixflowMissing(info) {
 export function isSupplementText(text, info) {
   const t = String(text || "").trim();
   if (/提醒|查清單|取消|功能|說明|額度/.test(t)) return false;
-  if (info.phone || info.area) return true;
+  if (info.phone || info.area || info.doorType || info.symptom) return true;
   if (info.preferredTime) return true;
   return t.length > 0 && t.length <= 20;
 }
@@ -161,14 +170,14 @@ export function fixflowReply({ leadId, isNew, missing, emergency, safety }) {
   const lines = [];
   if (emergency) lines.push(`⚠️ 這看起來比較緊急，我先幫你標記緊急、通知店家優先處理。${safety}`);
   lines.push(isNew
-    ? `收到，幫你登記維修需求了（案件編號 ${leadId}）。`
+    ? `收到，幫你登記自動門需求了（案件編號 ${leadId}）。`
     : `收到，補充資料併入案件 ${leadId} 了。`);
   if (missing.length) {
-    lines.push(`為了讓師傅好聯絡，麻煩再補一下：${missing.join("、")}，直接回我就行。`);
+    lines.push(`為了讓師傅好判斷和聯絡，麻煩再補一下：${missing.join("、")}，直接回我就行。`);
   } else {
     lines.push("資料齊了，店家確認後會跟你聯絡。");
   }
-  lines.push("價格和到府時間要等店家確認，我這邊先不亂報喔。");
+  lines.push("價格和到場時間要等店家確認，我這邊先不亂報喔。");
   return lines.join("\n");
 }
 
@@ -180,7 +189,7 @@ export function isInternalKey(name) {
 // 精確關鍵字用 replyToken 秒回固定內容：不進 KV 佇列、不耗推播額度。
 // 其餘訊息照舊進佇列由 AI 處理。群組仍須 @ 自己才會到這裡（shouldAccept 先過濾）。
 export const KEYWORD_REPLIES = {
-  "功能": "我可以幫你：\n・提醒：打「明天早上8點提醒我出門」\n・查詢：打「查清單」看交代過的事\n・取消：打「取消剛才的提醒」\n・維修登記：打「冷氣不冷，想預約維修」幫你建案件\n・說明：打「說明」看用法\n其他事直接打字交代就好，我會記下來處理。",
+  "功能": "我可以幫你：\n・提醒：打「明天早上8點提醒我出門」\n・查詢：打「查清單」看交代過的事\n・取消：打「取消剛才的提醒」\n・自動門登記：打「自動門感應不到人，門不開」幫你建案件\n・說明：打「說明」看用法\n其他事直接打字交代就好，我會記下來處理。",
   "說明": "用法很簡單，直接打字交代：\n・「明天早上8點提醒我出門」\n・「查清單」看目前交代的事\n・「取消剛才的提醒」\n關鍵字秒回：功能／清單／額度／撿漏／補貨。群組裡記得 @ 我，沒 @ 的訊息我看不到、也不會存。",
   "提醒": "要設提醒，直接打時間＋事情，例如「明天早上8點提醒我出門」「下午3點提醒我打電話」。我收到會確認，到點推播提醒你。",
   "查詢": "想查什麼直接打，例如「查清單」「我交代過什麼」。打「功能」看我能做什麼。",
@@ -340,7 +349,7 @@ export async function handleRequest(request, env, fetchImpl = fetch) {
   const path = url.pathname;
 
   if (path === "/health" && request.method === "GET") {
-    return jsonResponse({ ok: true, fixflow: "demo-2026-12-28" });
+    return jsonResponse({ ok: true, fixflow: "demo-autodoor-2026-12-28" });
   }
 
   // FixFlow 結案：agent 處理完且資料齊全後關閉未結案件，下一筆維修開新案
@@ -391,7 +400,7 @@ export async function handleRequest(request, env, fetchImpl = fetch) {
         let open = null;
         try { open = JSON.parse((await env.QUEUE.get(openKey)) || "null"); } catch { open = null; }
         const info = extractFixflowInfo(text);
-        const wantsNew = /新案件|另外一台|再一台|第二台/.test(text);
+        const wantsNew = /新案件|另外一扇|另一道門|再一扇|第二扇/.test(text);
         const routeFixflow = isFixflowText(text) || (open && !wantsNew && isSupplementText(text, info));
         if (routeFixflow) {
           // 去重：同一 webhookEventId（或 message.id）重送不重複建案/回覆
@@ -418,6 +427,8 @@ export async function handleRequest(request, env, fetchImpl = fetch) {
               phone: info.phone || open.info?.phone || "",
               area: info.area || open.info?.area || "",
               preferredTime: info.preferredTime || open.info?.preferredTime || "",
+              doorType: info.doorType || open.info?.doorType || "",
+              symptom: info.symptom || open.info?.symptom || "",
             };
             allMessages = [...(open.messages || []), text];
             createdAt = open.createdAt || event.timestamp || Date.now();
@@ -435,7 +446,8 @@ export async function handleRequest(request, env, fetchImpl = fetch) {
             fixflow: {
               leadId, isNew, category: cls.category, urgency: cls.urgency,
               emergency: cls.emergency, area: mergedInfo.area, phone: mergedInfo.phone,
-              preferredTime: mergedInfo.preferredTime, missing, allMessages, createdAt,
+              preferredTime: mergedInfo.preferredTime, doorType: mergedInfo.doorType,
+              symptom: mergedInfo.symptom, missing, allMessages, createdAt,
             },
           };
           await env.QUEUE.put(queueKey(event), JSON.stringify(record), {

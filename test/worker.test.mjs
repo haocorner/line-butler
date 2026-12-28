@@ -159,7 +159,7 @@ test("/push：需 Bearer，呼叫 LINE push API 並回傳結果", async () => {
 test("/health：免授權回 ok，不洩漏設定", async () => {
   const res = await handleRequest(new Request("https://w/health"), mockEnv(mockKV()));
   assert.equal(res.status, 200);
-  assert.deepEqual(await res.json(), { ok: true, fixflow: "demo-2026-12-28" });
+  assert.deepEqual(await res.json(), { ok: true, fixflow: "demo-autodoor-2026-12-28" });
 });
 
 test("/queue：沒訊息時不呼叫 KV list（省免費額度）；ack 清空後撤旗標", async () => {
@@ -289,16 +289,20 @@ function queueRecords(kv) {
     .map(([, v]) => JSON.parse(v));
 }
 
-test("FixFlow 路由：維修關鍵字命中、一般訊息不命中、分類與資訊擷取", () => {
-  assert.equal(isFixflowText("冷氣不冷，想預約維修"), true);
+test("FixFlow 路由：自動門關鍵字命中、舊冷氣與一般訊息不命中、分類與資訊擷取", () => {
+  assert.equal(isFixflowText("自動門感應不到人，門不開，想預約維修"), true);
   assert.equal(isFixflowText("維修"), true);
-  assert.equal(isFixflowText("廚房水管漏水"), true);
+  assert.equal(isFixflowText("鐵捲門遙控器沒反應"), true);
+  assert.equal(isFixflowText("冷氣不冷"), false);
+  assert.equal(isFixflowText("廚房水管漏水"), false);
   assert.equal(isFixflowText("明天早上8點提醒我出門"), false);
   assert.equal(isFixflowText("查清單"), false);
-  assert.equal(classifyFixflow("冷氣不冷").category, "冷氣");
-  assert.equal(classifyFixflow("水管漏水").category, "水電");
-  assert.equal(classifyFixflow("水管漏水").urgency, "high");
-  assert.equal(classifyFixflow("電線冒煙").emergency, true);
+  assert.equal(isFixflowText("出門買東西"), false);
+  assert.equal(classifyFixflow("自動門感應不到").category, "自動門維修");
+  assert.equal(classifyFixflow("自動門感應不到").urgency, "high");
+  assert.equal(classifyFixflow("想新裝自動門估價").category, "新裝估價");
+  assert.equal(classifyFixflow("自動門定期保養").category, "保養維護");
+  assert.equal(classifyFixflow("自動門夾到人").emergency, true);
   const info = extractFixflowInfo("台中市西屯區，電話0912-345-678，明天下午3點方便");
   assert.equal(info.phone, "0912345678");
   assert.match(info.area, /西屯區/);
@@ -308,7 +312,7 @@ test("FixFlow 路由：維修關鍵字命中、一般訊息不命中、分類與
 test("FixFlow 新案件：秒回追問缺資訊、建案進佇列、案件編號格式", async () => {
   const kv = mockKV();
   const { calls, body } = await postWebhook(mockEnv(kv), [
-    textEvent({ text: "冷氣不冷，想預約維修", id: "ff1" }),
+    textEvent({ text: "自動門感應不到人，門不開，想預約維修", id: "ff1" }),
   ]);
   assert.equal(body.accepted, 1);
   const reply = JSON.parse(calls[0].opts.body).messages[0].text;
@@ -319,14 +323,16 @@ test("FixFlow 新案件：秒回追問缺資訊、建案進佇列、案件編號
   const [rec] = queueRecords(kv);
   assert.equal(rec.type, "fixflow");
   assert.equal(rec.fixflow.isNew, true);
-  assert.equal(rec.fixflow.category, "冷氣");
+  assert.equal(rec.fixflow.category, "自動門維修");
   assert.deepEqual(rec.fixflow.missing, ["所在區域", "聯絡電話", "方便聯絡的時間"]);
+  assert.equal(rec.fixflow.doorType, "自動門");
+  assert.match(rec.fixflow.symptom, /感應不到|門不開/);
 });
 
 test("FixFlow 補充併案：補區域電話時間併同一案不重複建案；管家指令不併案", async () => {
   const kv = mockKV();
   const env = mockEnv(kv);
-  await postWebhook(env, [textEvent({ text: "冷氣不冷", id: "ff2a" })]);
+  await postWebhook(env, [textEvent({ text: "自動門門卡住", id: "ff2a" })]);
   const r2 = await postWebhook(env, [
     textEvent({ text: "台中市西屯區 0912345678 明天下午方便", id: "ff2b" }),
   ]);
@@ -344,14 +350,15 @@ test("FixFlow 補充併案：補區域電話時間併同一案不重複建案；
   assert.equal(queueRecords(kv)[2].type, undefined);
 });
 
-test("FixFlow 緊急：冒煙秒回安全提醒並標記緊急", async () => {
+test("FixFlow 緊急：夾到人秒回安全提醒並標記緊急", async () => {
   const kv = mockKV();
   const { calls } = await postWebhook(mockEnv(kv), [
-    textEvent({ text: "插座冒煙有焦味", id: "ff3" }),
+    textEvent({ text: "自動門夾到人了", id: "ff3" }),
   ]);
   const reply = JSON.parse(calls[0].opts.body).messages[0].text;
   assert.match(reply, /緊急/);
-  assert.match(reply, /總電源/);
+  assert.match(reply, /切掉門的電源/);
+  assert.match(reply, /119/);
   const [rec] = queueRecords(kv);
   assert.equal(rec.fixflow.emergency, true);
   assert.equal(rec.fixflow.urgency, "high");
@@ -361,7 +368,7 @@ test("FixFlow 緊急：冒煙秒回安全提醒並標記緊急", async () => {
 test("FixFlow 去重：同一 webhookEventId 重送不重複建案不重複回覆", async () => {
   const kv = mockKV();
   const env = mockEnv(kv);
-  const ev = { ...textEvent({ text: "熱水器不通", id: "ff4" }), webhookEventId: "evt-dup-1" };
+  const ev = { ...textEvent({ text: "車庫門遙控器沒反應", id: "ff4" }), webhookEventId: "evt-dup-1" };
   const r1 = await postWebhook(env, [ev]);
   const r2 = await postWebhook(env, [ev]);
   assert.equal(r1.body.accepted, 1);
@@ -374,10 +381,10 @@ test("FixFlow 邊界：群組維修訊息不走接單；/queue 不列內部 key�
   const kv = mockKV();
   const env = mockEnv(kv);
   const g = await postWebhook(env, [
-    textEvent({ sourceType: "group", mentionees: [{ isSelf: true }], text: "@大拇哥管家 冷氣不冷", id: "ff5g" }),
+    textEvent({ sourceType: "group", mentionees: [{ isSelf: true }], text: "@大拇哥管家 自動門不開", id: "ff5g" }),
   ]);
   assert.equal(JSON.parse(g.calls[0].opts.body).messages[0].text, "收到，我先記下來");
-  await postWebhook(env, [textEvent({ text: "冷氣不冷", id: "ff5a" })]);
+  await postWebhook(env, [textEvent({ text: "自動門不開", id: "ff5a" })]);
   const auth = { headers: { Authorization: `Bearer ${QUEUE_TOKEN}` } };
   const list = await (await handleRequest(new Request("https://w/queue", auth), env)).json();
   assert.equal(list.count, 2); // 群組訊息 + FixFlow 案件，內部 key 不列
@@ -388,6 +395,6 @@ test("FixFlow 邊界：群組維修訊息不走接單；/queue 不列內部 key�
     body: JSON.stringify({ userId: "U123" }),
   }), env);
   assert.equal((await close.json()).ok, true);
-  const r = await postWebhook(env, [textEvent({ text: "馬桶不通", id: "ff5b" })]);
+  const r = await postWebhook(env, [textEvent({ text: "鐵捲門門異音", id: "ff5b" })]);
   assert.match(JSON.parse(r.calls[0].opts.body).messages[0].text, /FF-\d{8}-002/);
 });
