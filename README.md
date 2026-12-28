@@ -47,3 +47,14 @@ node --test test/worker.test.mjs
 ```
 
 離線測試涵蓋簽章驗證、mention 過濾、佇列存取、ack 刪除、push 授權、health。
+
+## FixFlow AI 示範版（2026-12-28）
+
+1:1 維修訊息（冷氣/水電/漏水/維修等關鍵字，或以「維修」開頭）走接單流程：
+Worker 秒回確認＋追問所在區域/聯絡電話/方便聯絡時間（reply 不扣額度，
+不報價、不承諾到府時間；冒煙/漏電/瓦斯味/淹水加安全提醒並標緊急），
+案件存 KV `fixflow:open:<userId>`（TTL 24h），補充訊息併同一案，
+`fixflow:seen:<eventId>` 去重，案件編號 `FF-YYYYMMDD-NNN`。
+佇列紀錄 `type:"fixflow"` 含分類/急迫度/已擷取資訊/缺項，由 hook agent
+寫入 Google Sheet「FixFlow_AI_CRM」、Email 通知店家、每案 push 一次確認。
+`POST /fixflow/close`（Bearer）關閉未結案件。群組訊息不走接單。

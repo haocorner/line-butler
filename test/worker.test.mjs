@@ -17,7 +17,8 @@ function mockKV() {
     async put(k, v) { store.set(k, v); },
     async get(k) { return store.has(k) ? store.get(k) : null; },
     async delete(k) { store.delete(k); },
-    async list() { return { keys: [...store.keys()].map((name) => ({ name })) }; },
+    listCalls: 0,
+    async list() { this.listCalls++; return { keys: [...store.keys()].map((name) => ({ name })) }; },
   };
 }
 
@@ -89,8 +90,8 @@ test("webhook：接受的訊息存 KV 並秒回 reply；沒@的群組訊息不�
   const { res, calls, body } = await postWebhook(mockEnv(kv), events);
   assert.equal(res.status, 200);
   assert.equal(body.accepted, 1);
-  assert.equal(kv.store.size, 2); // 訊息 + __pending__ 旗標
-  const [stored] = [...kv.store.entries()].filter(([k]) => k !== '__pending__').map(([, v]) => JSON.parse(v));
+  assert.equal(kv.store.size, 2); // 訊息 + pending 旗標
+  const [stored] = [...kv.store.entries()].filter(([k]) => k !== "__pending__").map(([, v]) => JSON.parse(v));
   assert.equal(stored.text, "明天早上8點提醒我出門");
   assert.equal(stored.groupId, "G123");
   assert.equal(stored.sourceType, "group");
@@ -103,7 +104,7 @@ test("/queue 與 /ack：需 Bearer；ack 刪除已處理訊息", async () => {
   const kv = mockKV();
   const env = mockEnv(kv);
   await postWebhook(env, [textEvent({ id: "a" }), textEvent({ id: "b" })]);
-  assert.equal(kv.store.size, 3); // 2 訊息 + 旗標
+  assert.equal(kv.store.size, 3); // 2 訊息 + pending 旗標
 
   const noAuth = await handleRequest(new Request("https://w/queue"), env);
   assert.equal(noAuth.status, 401);
@@ -158,7 +159,41 @@ test("/push：需 Bearer，呼叫 LINE push API 並回傳結果", async () => {
 test("/health：免授權回 ok，不洩漏設定", async () => {
   const res = await handleRequest(new Request("https://w/health"), mockEnv(mockKV()));
   assert.equal(res.status, 200);
-  assert.deepEqual(await res.json(), { ok: true });
+  assert.deepEqual(await res.json(), { ok: true, fixflow: "demo-2026-12-28" });
+});
+
+test("/queue：沒訊息時不呼叫 KV list（省免費額度）；ack 清空後撤旗標", async () => {
+  const kv = mockKV();
+  const env = mockEnv(kv);
+  const auth = { headers: { Authorization: `Bearer ${QUEUE_TOKEN}` } };
+
+  // 空佇列連問 5 次：只 get 旗標，list 0 次
+  for (let i = 0; i < 5; i++) {
+    const res = await handleRequest(new Request("https://w/queue", auth), env);
+    assert.equal((await res.json()).count, 0);
+  }
+  assert.equal(kv.listCalls, 0);
+
+  // 有訊息：旗標在，/queue 才 list 並回訊息（旗標本身不算訊息）
+  await postWebhook(env, [textEvent({ id: "only" })]);
+  const list = await (await handleRequest(new Request("https://w/queue", auth), env)).json();
+  assert.equal(list.count, 1);
+  assert.equal(kv.listCalls, 1);
+
+  // ack 清空：旗標撤掉，之後 /queue 又回到不 list
+  await handleRequest(
+    new Request("https://w/ack", {
+      method: "POST",
+      headers: { ...auth.headers, "Content-Type": "application/json" },
+      body: JSON.stringify({ keys: [list.messages[0].key] }),
+    }),
+    env,
+  );
+  assert.equal(kv.store.size, 0);
+  const before = kv.listCalls;
+  const res = await handleRequest(new Request("https://w/queue", auth), env);
+  assert.equal((await res.json()).count, 0);
+  assert.equal(kv.listCalls, before);
 });
 
 import { keywordReply, normalizeKeyword } from "../worker.js";
@@ -243,4 +278,116 @@ test("/push：帶 card 送 Flex、格式錯退回純文字", async () => {
   assert.equal(JSON.parse(calls[0].opts.body).messages[0].type, "flex");
   await handleRequest(mk({ to: "U1", text: "出門", card: { nope: 1 } }), env, fetchImpl);
   assert.equal(JSON.parse(calls[1].opts.body).messages[0].type, "text");
+});
+
+// ---------- FixFlow 示範版 ----------
+import { isFixflowText, classifyFixflow, extractFixflowInfo } from "../worker.js";
+
+function queueRecords(kv) {
+  return [...kv.store.entries()]
+    .filter(([k]) => !k.startsWith("fixflow:") && k !== "__pending__")
+    .map(([, v]) => JSON.parse(v));
+}
+
+test("FixFlow 路由：維修關鍵字命中、一般訊息不命中、分類與資訊擷取", () => {
+  assert.equal(isFixflowText("冷氣不冷，想預約維修"), true);
+  assert.equal(isFixflowText("維修"), true);
+  assert.equal(isFixflowText("廚房水管漏水"), true);
+  assert.equal(isFixflowText("明天早上8點提醒我出門"), false);
+  assert.equal(isFixflowText("查清單"), false);
+  assert.equal(classifyFixflow("冷氣不冷").category, "冷氣");
+  assert.equal(classifyFixflow("水管漏水").category, "水電");
+  assert.equal(classifyFixflow("水管漏水").urgency, "high");
+  assert.equal(classifyFixflow("電線冒煙").emergency, true);
+  const info = extractFixflowInfo("台中市西屯區，電話0912-345-678，明天下午3點方便");
+  assert.equal(info.phone, "0912345678");
+  assert.match(info.area, /西屯區/);
+  assert.match(info.preferredTime, /明天下午3點/);
+});
+
+test("FixFlow 新案件：秒回追問缺資訊、建案進佇列、案件編號格式", async () => {
+  const kv = mockKV();
+  const { calls, body } = await postWebhook(mockEnv(kv), [
+    textEvent({ text: "冷氣不冷，想預約維修", id: "ff1" }),
+  ]);
+  assert.equal(body.accepted, 1);
+  const reply = JSON.parse(calls[0].opts.body).messages[0].text;
+  assert.match(reply, /FF-\d{8}-001/);
+  assert.match(reply, /所在區域/);
+  assert.match(reply, /聯絡電話/);
+  assert.match(reply, /不亂報/);
+  const [rec] = queueRecords(kv);
+  assert.equal(rec.type, "fixflow");
+  assert.equal(rec.fixflow.isNew, true);
+  assert.equal(rec.fixflow.category, "冷氣");
+  assert.deepEqual(rec.fixflow.missing, ["所在區域", "聯絡電話", "方便聯絡的時間"]);
+});
+
+test("FixFlow 補充併案：補區域電話時間併同一案不重複建案；管家指令不併案", async () => {
+  const kv = mockKV();
+  const env = mockEnv(kv);
+  await postWebhook(env, [textEvent({ text: "冷氣不冷", id: "ff2a" })]);
+  const r2 = await postWebhook(env, [
+    textEvent({ text: "台中市西屯區 0912345678 明天下午方便", id: "ff2b" }),
+  ]);
+  const reply2 = JSON.parse(r2.calls[0].opts.body).messages[0].text;
+  assert.match(reply2, /併入案件 FF-\d{8}-001/);
+  assert.match(reply2, /資料齊了/);
+  const recs = queueRecords(kv);
+  assert.equal(recs.length, 2);
+  assert.equal(recs[1].fixflow.leadId, recs[0].fixflow.leadId);
+  assert.equal(recs[1].fixflow.isNew, false);
+  assert.deepEqual(recs[1].fixflow.missing, []);
+  // 未結案件期間的提醒指令仍走管家，不併案
+  const r3 = await postWebhook(env, [textEvent({ text: "明天早上8點提醒我出門", id: "ff2c" })]);
+  assert.equal(JSON.parse(r3.calls[0].opts.body).messages[0].text, "收到，我先記下來");
+  assert.equal(queueRecords(kv)[2].type, undefined);
+});
+
+test("FixFlow 緊急：冒煙秒回安全提醒並標記緊急", async () => {
+  const kv = mockKV();
+  const { calls } = await postWebhook(mockEnv(kv), [
+    textEvent({ text: "插座冒煙有焦味", id: "ff3" }),
+  ]);
+  const reply = JSON.parse(calls[0].opts.body).messages[0].text;
+  assert.match(reply, /緊急/);
+  assert.match(reply, /總電源/);
+  const [rec] = queueRecords(kv);
+  assert.equal(rec.fixflow.emergency, true);
+  assert.equal(rec.fixflow.urgency, "high");
+  assert.equal(rec.fixflow.category, "緊急");
+});
+
+test("FixFlow 去重：同一 webhookEventId 重送不重複建案不重複回覆", async () => {
+  const kv = mockKV();
+  const env = mockEnv(kv);
+  const ev = { ...textEvent({ text: "熱水器不通", id: "ff4" }), webhookEventId: "evt-dup-1" };
+  const r1 = await postWebhook(env, [ev]);
+  const r2 = await postWebhook(env, [ev]);
+  assert.equal(r1.body.accepted, 1);
+  assert.equal(r2.body.accepted, 0);
+  assert.equal(r2.calls.length, 0);
+  assert.equal(queueRecords(kv).length, 1);
+});
+
+test("FixFlow 邊界：群組維修訊息不走接單；/queue 不列內部 key；結案後開新案", async () => {
+  const kv = mockKV();
+  const env = mockEnv(kv);
+  const g = await postWebhook(env, [
+    textEvent({ sourceType: "group", mentionees: [{ isSelf: true }], text: "@大拇哥管家 冷氣不冷", id: "ff5g" }),
+  ]);
+  assert.equal(JSON.parse(g.calls[0].opts.body).messages[0].text, "收到，我先記下來");
+  await postWebhook(env, [textEvent({ text: "冷氣不冷", id: "ff5a" })]);
+  const auth = { headers: { Authorization: `Bearer ${QUEUE_TOKEN}` } };
+  const list = await (await handleRequest(new Request("https://w/queue", auth), env)).json();
+  assert.equal(list.count, 2); // 群組訊息 + FixFlow 案件，內部 key 不列
+  assert.ok(list.messages.every((m) => !m.key.startsWith("fixflow:")));
+  // 結案
+  const close = await handleRequest(new Request("https://w/fixflow/close", {
+    method: "POST", headers: { ...auth.headers, "Content-Type": "application/json" },
+    body: JSON.stringify({ userId: "U123" }),
+  }), env);
+  assert.equal((await close.json()).ok, true);
+  const r = await postWebhook(env, [textEvent({ text: "馬桶不通", id: "ff5b" })]);
+  assert.match(JSON.parse(r.calls[0].opts.body).messages[0].text, /FF-\d{8}-002/);
 });

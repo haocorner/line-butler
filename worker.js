@@ -79,11 +79,108 @@ export function toQueueRecord(event) {
 }
 
 
+// ---------- FixFlow AI 示範版（2026-12-28） ----------
+// 1:1 維修訊息 → 秒回確認＋追問缺資訊（reply 不扣額度）→ 進佇列由 agent
+// 分類/寫 Sheet/Email 老闆/push 一次確認。AI 不報價、不承諾到府時間。
+// 案件狀態存 KV fixflow:open:<userId>（TTL 24h），補充訊息併同一案；
+// fixflow:seen:<eventId> 去重；fixflow:seq:<日期> 案件序號。
+// 這些內部 key 不進 /queue 清單（isInternalKey 過濾），不影響原管家佇列。
+export const FIXFLOW_KEYWORDS = [
+  "冷氣", "空調", "水電", "漏水", "水管", "馬桶", "熱水器", "維修", "修理",
+  "不冷", "不通", "跳電", "漏電", "冒煙", "瓦斯味", "淹水", "沒水", "沒電",
+  "電燈", "插座", "水龍頭", "排水", "堵塞", "清洗冷氣", "裝冷氣", "移機",
+];
+export const FIXFLOW_EMERGENCY = {
+  "冒煙": "先關掉總電源、不要碰冒煙的設備，離開現場到安全的地方；有火勢直接打 119。",
+  "漏電": "先關掉總電源、不要碰漏電的設備和積水，離開現場到安全的地方。",
+  "瓦斯味": "先開窗通風、不要開關任何電器或點火，離開現場到安全處，必要時打 119 或瓦斯公司緊急專線。",
+  "淹水": "先關水源總開關；水位接近插座時也關總電源，不要站在積水裡碰電器。",
+};
+
+export function isFixflowText(text) {
+  if (typeof text !== "string") return false;
+  const t = text.trim();
+  if (t.startsWith("維修")) return true;
+  return FIXFLOW_KEYWORDS.some((k) => t.includes(k));
+}
+
+export function classifyFixflow(text) {
+  const t = String(text || "");
+  const emergencyKey = Object.keys(FIXFLOW_EMERGENCY).find((k) => t.includes(k));
+  if (emergencyKey) {
+    return { category: "緊急", urgency: "high", emergency: true, safety: FIXFLOW_EMERGENCY[emergencyKey] };
+  }
+  let category = "居家維修";
+  if (/冷氣|空調|不冷|移機/.test(t)) category = "冷氣";
+  else if (/水電|漏水|水管|馬桶|熱水器|跳電|沒水|沒電|電燈|插座|水龍頭|排水|堵塞|不通/.test(t)) category = "水電";
+  const urgency = /漏水|跳電|沒水|沒電|不通/.test(t) ? "high" : "medium";
+  return { category, urgency, emergency: false, safety: "" };
+}
+
+export function extractFixflowInfo(text) {
+  const t = String(text || "");
+  const phoneMatch = t.match(/09\d{2}[-\s]?\d{3}[-\s]?\d{3}/) || t.match(/0\d{1,2}-\d{6,8}/);
+  const areaMatch =
+    t.match(/([\u4e00-\u9fff]{2,3}[市縣]\s*[\u4e00-\u9fff]{1,3}[區鄉鎮])/) ||
+    t.match(/([\u4e00-\u9fff]{1,3}區)/);
+  const timeMatch = t.match(
+    /((?:今天|明天|後天|下週[一二三四五六日天]|週[一二三四五六日天])\s*(?:早上|上午|中午|下午|晚上|傍晚)?\s*(?:\d{1,2}\s*點(?:半|\d{1,2}分)?)?|(?:早上|上午|中午|下午|晚上|傍晚)\s*(?:\d{1,2}\s*點(?:半|\d{1,2}分)?)?|\d{1,2}\s*點(?:半|\d{1,2}分)?)/,
+  );
+  const preferredTime = timeMatch ? timeMatch[1].replace(/\s+/g, "") : "";
+  return {
+    phone: phoneMatch ? phoneMatch[0].replace(/[-\s]/g, "") : "",
+    area: areaMatch ? areaMatch[1].replace(/\s+/g, "") : "",
+    preferredTime,
+  };
+}
+
+export function fixflowMissing(info) {
+  const missing = [];
+  if (!info.area) missing.push("所在區域");
+  if (!info.phone) missing.push("聯絡電話");
+  if (!info.preferredTime) missing.push("方便聯絡的時間");
+  return missing;
+}
+
+// 未結案件的補充訊息：含電話/區域/時間，或短句補充；管家指令（提醒/查詢/取消）不併案
+export function isSupplementText(text, info) {
+  const t = String(text || "").trim();
+  if (/提醒|查清單|取消|功能|說明|額度/.test(t)) return false;
+  if (info.phone || info.area) return true;
+  if (info.preferredTime) return true;
+  return t.length > 0 && t.length <= 20;
+}
+
+export function taipeiDateStamp(ts) {
+  const d = new Date((ts || Date.now()) + 8 * 60 * 60 * 1000);
+  const p = (n) => String(n).padStart(2, "0");
+  return `${d.getUTCFullYear()}${p(d.getUTCMonth() + 1)}${p(d.getUTCDate())}`;
+}
+
+export function fixflowReply({ leadId, isNew, missing, emergency, safety }) {
+  const lines = [];
+  if (emergency) lines.push(`⚠️ 這看起來比較緊急，我先幫你標記緊急、通知店家優先處理。${safety}`);
+  lines.push(isNew
+    ? `收到，幫你登記維修需求了（案件編號 ${leadId}）。`
+    : `收到，補充資料併入案件 ${leadId} 了。`);
+  if (missing.length) {
+    lines.push(`為了讓師傅好聯絡，麻煩再補一下：${missing.join("、")}，直接回我就行。`);
+  } else {
+    lines.push("資料齊了，店家確認後會跟你聯絡。");
+  }
+  lines.push("價格和到府時間要等店家確認，我這邊先不亂報喔。");
+  return lines.join("\n");
+}
+
+export function isInternalKey(name) {
+  return name === PENDING_KEY || name.startsWith("fixflow:");
+}
+
 // ---------- 關鍵字即時回覆層 ----------
 // 精確關鍵字用 replyToken 秒回固定內容：不進 KV 佇列、不耗推播額度。
 // 其餘訊息照舊進佇列由 AI 處理。群組仍須 @ 自己才會到這裡（shouldAccept 先過濾）。
 export const KEYWORD_REPLIES = {
-  "功能": "我可以幫你：\n・提醒：打「明天早上8點提醒我出門」\n・查詢：打「查清單」看交代過的事\n・取消：打「取消剛才的提醒」\n・說明：打「說明」看用法\n其他事直接打字交代就好，我會記下來處理。",
+  "功能": "我可以幫你：\n・提醒：打「明天早上8點提醒我出門」\n・查詢：打「查清單」看交代過的事\n・取消：打「取消剛才的提醒」\n・維修登記：打「冷氣不冷，想預約維修」幫你建案件\n・說明：打「說明」看用法\n其他事直接打字交代就好，我會記下來處理。",
   "說明": "用法很簡單，直接打字交代：\n・「明天早上8點提醒我出門」\n・「查清單」看目前交代的事\n・「取消剛才的提醒」\n關鍵字秒回：功能／清單／額度／撿漏／補貨。群組裡記得 @ 我，沒 @ 的訊息我看不到、也不會存。",
   "提醒": "要設提醒，直接打時間＋事情，例如「明天早上8點提醒我出門」「下午3點提醒我打電話」。我收到會確認，到點推播提醒你。",
   "查詢": "想查什麼直接打，例如「查清單」「我交代過什麼」。打「功能」看我能做什麼。",
@@ -243,6 +340,16 @@ export async function handleRequest(request, env, fetchImpl = fetch) {
   const path = url.pathname;
 
   if (path === "/health" && request.method === "GET") {
+    return jsonResponse({ ok: true, fixflow: "demo-2026-12-28" });
+  }
+
+  // FixFlow 結案：agent 處理完且資料齊全後關閉未結案件，下一筆維修開新案
+  if (path === "/fixflow/close" && request.method === "POST") {
+    if (!isAuthorized(request, env)) return jsonResponse({ error: "unauthorized" }, 401);
+    let body;
+    try { body = await request.json(); } catch { return jsonResponse({ error: "invalid json" }, 400); }
+    if (!body.userId) return jsonResponse({ error: "userId is required" }, 400);
+    await env.QUEUE.delete(`fixflow:open:${body.userId}`);
     return jsonResponse({ ok: true });
   }
 
@@ -276,6 +383,72 @@ export async function handleRequest(request, env, fetchImpl = fetch) {
         continue;
       }
       if (!shouldAccept(event)) continue; // 沒 @ 的群組訊息：丟棄、不儲存
+      // FixFlow 示範版：只處理 1:1；維修關鍵字或未結案件的補充訊息走接單流程
+      const src = event.source || {};
+      if (src.type === "user" && src.userId && !keywordReply(event.message.text)) {
+        const text = event.message.text;
+        const openKey = `fixflow:open:${src.userId}`;
+        let open = null;
+        try { open = JSON.parse((await env.QUEUE.get(openKey)) || "null"); } catch { open = null; }
+        const info = extractFixflowInfo(text);
+        const wantsNew = /新案件|另外一台|再一台|第二台/.test(text);
+        const routeFixflow = isFixflowText(text) || (open && !wantsNew && isSupplementText(text, info));
+        if (routeFixflow) {
+          // 去重：同一 webhookEventId（或 message.id）重送不重複建案/回覆
+          const dedupId = event.webhookEventId || event.message.id;
+          if (dedupId) {
+            const seenKey = `fixflow:seen:${dedupId}`;
+            if ((await env.QUEUE.get(seenKey)) === "1") continue;
+            await env.QUEUE.put(seenKey, "1", { expirationTtl: QUEUE_TTL_SECONDS });
+          }
+          const isNew = !open || wantsNew;
+          let leadId, mergedInfo, allMessages, createdAt;
+          if (isNew) {
+            const stamp = taipeiDateStamp(event.timestamp);
+            const seqKey = `fixflow:seq:${stamp}`;
+            const seq = (parseInt((await env.QUEUE.get(seqKey)) || "0", 10) || 0) + 1;
+            await env.QUEUE.put(seqKey, String(seq), { expirationTtl: 2 * QUEUE_TTL_SECONDS });
+            leadId = `FF-${stamp}-${String(seq).padStart(3, "0")}`;
+            mergedInfo = info;
+            allMessages = [text];
+            createdAt = event.timestamp || Date.now();
+          } else {
+            leadId = open.leadId;
+            mergedInfo = {
+              phone: info.phone || open.info?.phone || "",
+              area: info.area || open.info?.area || "",
+              preferredTime: info.preferredTime || open.info?.preferredTime || "",
+            };
+            allMessages = [...(open.messages || []), text];
+            createdAt = open.createdAt || event.timestamp || Date.now();
+          }
+          const cls = classifyFixflow(allMessages.join(" "));
+          const missing = fixflowMissing(mergedInfo);
+          await env.QUEUE.put(openKey, JSON.stringify({
+            leadId, createdAt, info: mergedInfo, messages: allMessages,
+            category: cls.category, urgency: cls.urgency, emergency: cls.emergency,
+          }), { expirationTtl: QUEUE_TTL_SECONDS });
+          const record = {
+            ...toQueueRecord(event),
+            type: "fixflow",
+            text: `【FixFlow${isNew ? "新案件" : "補充"} ${leadId}】${text}`,
+            fixflow: {
+              leadId, isNew, category: cls.category, urgency: cls.urgency,
+              emergency: cls.emergency, area: mergedInfo.area, phone: mergedInfo.phone,
+              preferredTime: mergedInfo.preferredTime, missing, allMessages, createdAt,
+            },
+          };
+          await env.QUEUE.put(queueKey(event), JSON.stringify(record), {
+            expirationTtl: QUEUE_TTL_SECONDS,
+          });
+          await env.QUEUE.put(PENDING_KEY, "1", { expirationTtl: QUEUE_TTL_SECONDS });
+          accepted++;
+          await sendReply(fetchImpl, env, event.replyToken, fixflowReply({
+            leadId, isNew, missing, emergency: cls.emergency, safety: cls.safety,
+          }), true);
+          continue;
+        }
+      }
       const kw = keywordReply(event.message.text);
       if (kw) {
         // 關鍵字秒回：不進佇列、不耗推播額度；清單改 Flex 卡片（reply 卡片不耗額度）
@@ -308,7 +481,7 @@ export async function handleRequest(request, env, fetchImpl = fetch) {
     const listed = await env.QUEUE.list();
     const messages = [];
     for (const { name } of listed.keys) {
-      if (name === PENDING_KEY) continue;
+      if (isInternalKey(name)) continue;
       const raw = await env.QUEUE.get(name);
       if (raw == null) continue;
       let record;
@@ -334,10 +507,10 @@ export async function handleRequest(request, env, fetchImpl = fetch) {
     }
     const keys = Array.isArray(body.keys) ? body.keys : [];
     for (const key of keys) {
-      if (typeof key === "string" && key && key !== PENDING_KEY) await env.QUEUE.delete(key);
+      if (typeof key === "string" && key && !isInternalKey(key)) await env.QUEUE.delete(key);
     }
     const listed = await env.QUEUE.list();
-    if (!listed.keys.some(({ name }) => name !== PENDING_KEY))
+    if (!listed.keys.some(({ name }) => !isInternalKey(name)))
       await env.QUEUE.delete(PENDING_KEY);
     return jsonResponse({ ok: true, deleted: keys.length });
   }
