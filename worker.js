@@ -548,7 +548,7 @@ export function fixflowReply({ leadId, isNew, missing, emergency, safety, catego
 // 行業內容（關鍵字 FIXFLOW_KEYWORDS、分類 classifyFixflow、簡易排除卡、
 // 選單圖）目前寫在程式，換行業改這幾處，見 README 模組手冊。
 export const FIXFLOW_MODULE = {
-  version: "module-finalfix-2026-12-28",
+  version: "module-paused-butler-2026-12-30",
   get industry() { return SHOP_CONFIG.industry; },
   get casePrefix() { return SHOP_CONFIG.casePrefix; },
   get remindAfterMinutes() { return SHOP_CONFIG.reminders.afterMinutes; },
@@ -557,6 +557,14 @@ export const FIXFLOW_MODULE = {
   get dailySummaryHourTaipei() { const r = SHOP_CONFIG.reminders || {}; const h = r.dailySummaryHourTaipei ?? r.dailySummaryHour; return Number.isFinite(h) && h >= 0 && h <= 23 ? h : 9; },
 };
 export const FIXFLOW_OWNER_KEY = "fixflow:owner";
+// FF 模組暫停旗標（2026-12-30 使用者定：測試模組先暫停，管家繼續）。
+// KV fixflow:paused="1" 時所有 FF 專屬分支不觸發（不建案/不追問/不推播/
+// 不掛圖文選單），一般訊息照常走管家佇列；案件/設定/綁定全保留，
+// POST /fixflow/pause {paused:false} 即可恢復（選單重新掛預設）。
+export const FIXFLOW_PAUSED_KEY = "fixflow:paused";
+export async function fixflowPaused(env) {
+  return (await env.QUEUE.get(FIXFLOW_PAUSED_KEY).catch(() => null)) === "1";
+}
 export const FIXFLOW_OWNER_BIND_CODE_KEY = "fixflow:ownerBindCode";
 // 老闆群組接收（2026-12-28 使用者拍板）：老闆＋師傅群組邀 OA 加入，
 // 群組 @OA 傳「綁定老闆群組」存 groupId；模式 personal/group/both，
@@ -2522,7 +2530,7 @@ export const FIXFLOW_PRESERVED_KEYS = [
   FIXFLOW_WEBSITE_URL_KEY,
   FIXFLOW_CASES_URL_KEY,
   FIXFLOW_CASES_TOKEN_KEY, FIXFLOW_SHOP_CONFIG_KEY,
-  "fixflow:richMenuId",
+  "fixflow:richMenuId", FIXFLOW_PAUSED_KEY,
 ];
 
 const FIXFLOW_RECORD_KEY_PREFIXES = [
@@ -3043,7 +3051,10 @@ export function fixflowInContactHours(now = Date.now()) {
 }
 export async function handleScheduled(env, fetchImpl = fetch, now = Date.now(), opts = {}) {
   const result = { checked: 0, reminded: [], dailySent: false, unhandled: 0, dryRun: Boolean(opts.dryRun),
-    maintenanceReminded: [], maintenanceDue: [] };
+    maintenanceReminded: [], maintenanceDue: [], paused: false };
+  // FF 暫停：cron 整段不跑——不推逾時/彙總/保養、不掃案件，連 KV list 都省
+  // （288 次/日）。佇列 FF 紀錄不 ack、不刪，恢復後 cron 再同步。
+  if (await fixflowPaused(env)) { result.paused = true; return result; }
   // 後台獨立化：cron 先把佇列 FixFlow 紀錄同步進案件紀錄並 ack（不靠 Muse），
   // 再掃案件索引做逾時提醒/每日彙總。一次 list 全用，省 KV list 額度。
   const allNames = await listKvKeys(env).catch(() => []);
@@ -3241,7 +3252,7 @@ export function fixflowRichMenu(shopPhone, websiteUrl) {
 // 精確關鍵字用 replyToken 秒回固定內容：不進 KV 佇列、不耗推播額度。
 // 其餘訊息照舊進佇列由 AI 處理。群組仍須 @ 自己才會到這裡（shouldAccept 先過濾）。
 export const KEYWORD_REPLIES = {
-  "功能": "我可以幫你：\n・提醒：打「明天早上8點提醒我出門」\n・查詢：打「查清單」看交代過的事\n・取消：打「取消剛才的提醒」\n・自動門登記：打「自動門感應不到人，門不開」幫你建案件\n・說明：打「說明」看用法\n其他事直接打字交代就好，我會記下來處理。",
+  "功能": "我可以幫你：\n・提醒：打「明天早上8點提醒我出門」\n・查詢：打「查清單」看交代過的事\n・取消：打「取消剛才的提醒」\n・傳照片/位置給我也可以，我會記下來處理\n・說明：打「說明」看用法\n其他事直接打字交代就好，我會記下來處理。",
   "說明": "用法很簡單，直接打字交代：\n・「明天早上8點提醒我出門」\n・「查清單」看目前交代的事\n・「取消剛才的提醒」\n關鍵字秒回：功能／清單／額度／撿漏／補貨。群組裡記得 @ 我，沒 @ 的訊息我看不到、也不會存。",
   "提醒": "要設提醒，直接打時間＋事情，例如「明天早上8點提醒我出門」「下午3點提醒我打電話」。我收到會確認，到點推播提醒你。",
   "查詢": "想查什麼直接打，例如「查清單」「我交代過什麼」。打「功能」看我能做什麼。",
@@ -3554,7 +3565,58 @@ export async function handleRequest(request, env, fetchImpl = fetch, ctx = null)
   await loadShopConfig(env, path === "/fixflow/status" || path === "/fixflow/shop-config").catch(() => {});
 
   if (path === "/health" && request.method === "GET") {
-    return jsonResponse({ ok: true, fixflow: FIXFLOW_MODULE.version });
+    return jsonResponse({ ok: true, fixflow: FIXFLOW_MODULE.version,
+      fixflowPaused: await fixflowPaused(env) });
+  }
+
+  // FF 模組暫停/恢復（Bearer，可逆）：旗標先落地生效，圖文選單預設跟著
+  // 取消/重掛（只取消預設、不刪選單本身，id 留在 fixflow:richMenuId）。
+  // 選單 API 失敗回報 richMenu.ok=false，旗標仍生效，不假裝全成功。
+  if (path === "/fixflow/pause" && (request.method === "GET" || request.method === "POST")) {
+    if (!isAuthorized(request, env)) return jsonResponse({ error: "unauthorized" }, 401);
+    if (request.method === "GET") {
+      return jsonResponse({ ok: true, paused: await fixflowPaused(env) });
+    }
+    let body;
+    try { body = await request.json(); } catch { return jsonResponse({ error: "invalid json" }, 400); }
+    if (typeof body.paused !== "boolean") {
+      return jsonResponse({ error: "paused boolean is required" }, 400);
+    }
+    if (body.paused) await env.QUEUE.put(FIXFLOW_PAUSED_KEY, "1");
+    else await env.QUEUE.delete(FIXFLOW_PAUSED_KEY);
+    const auth = { Authorization: `Bearer ${env.LINE_CHANNEL_ACCESS_TOKEN}` };
+    let richMenu = { ok: true, action: body.paused ? "unset-default" : "set-default" };
+    if (body.paused) {
+      const res = await fetchImpl("https://api.line.me/v2/bot/user/all/richmenu", {
+        method: "DELETE", headers: auth,
+      }).catch(() => null);
+      richMenu = { ...richMenu, ok: Boolean(res && res.ok), status: res ? res.status : 0 };
+    } else {
+      const storedId = await env.QUEUE.get("fixflow:richMenuId").catch(() => null);
+      if (!storedId) {
+        richMenu = { ...richMenu, ok: false, status: 0, error: "no stored richMenuId" };
+      } else {
+        const res = await fetchImpl(`https://api.line.me/v2/bot/user/all/richmenu/${storedId}`, {
+          method: "POST", headers: auth,
+        }).catch(() => null);
+        richMenu = { ...richMenu, ok: Boolean(res && res.ok), status: res ? res.status : 0,
+          richMenuId: storedId };
+      }
+    }
+    return jsonResponse({ ok: true, paused: body.paused, richMenu });
+  }
+
+  // 管家狀態（Bearer）：pending 旗標年齡＋FF 暫停狀態，巡檢不用 list KV。
+  if (path === "/butler/status" && request.method === "GET") {
+    if (!isAuthorized(request, env)) return jsonResponse({ error: "unauthorized" }, 401);
+    const [pendingRaw, paused] = await Promise.all([
+      env.QUEUE.get(PENDING_KEY).catch(() => null), fixflowPaused(env),
+    ]);
+    const pendingTs = parseInt(pendingRaw || "", 10);
+    return jsonResponse({ ok: true, version: FIXFLOW_MODULE.version, fixflowPaused: paused,
+      queuePending: Boolean(pendingRaw),
+      queuePendingAgeSeconds: pendingTs > 0 ? Math.max(0, Math.round((Date.now() - pendingTs) / 1000)) : null,
+      keywords: Object.keys(KEYWORD_REPLIES) });
   }
 
   // 簡易排除步驟圖公開供圖（LINE 圖片訊息抓取，無個資不需授權）
@@ -3618,7 +3680,7 @@ export async function handleRequest(request, env, fetchImpl = fetch, ctx = null)
     for (const c of cases) byStatus[c.status || "待處理"] = (byStatus[c.status || "待處理"] || 0) + 1;
     let lastDiag = null;
     try { const d = JSON.parse(diagRaw || "[]"); lastDiag = Array.isArray(d) && d.length ? d[d.length - 1] : null; } catch {}
-    return jsonResponse({ ok: true, module: FIXFLOW_MODULE,
+    return jsonResponse({ ok: true, module: FIXFLOW_MODULE, paused: await fixflowPaused(env),
       ownerBound: Boolean(ownerCfg.ownerId), groupBound: Boolean(ownerCfg.groupId),
       notifyMode: ownerCfg.mode || (ownerCfg.groupId ? "mixed" : "personal"),
       shopPhoneSet: Boolean(shopPhone || SHOP_CONFIG.shop.phone), websiteSet: Boolean(website || SHOP_CONFIG.shop.websiteProductUrl),
@@ -3869,6 +3931,7 @@ export async function handleRequest(request, env, fetchImpl = fetch, ctx = null)
     let body;
     try { body = await request.json(); } catch { return jsonResponse({ error: "invalid json" }, 400); }
     if (!body.key) return jsonResponse({ error: "key is required" }, 400);
+    if (await fixflowPaused(env)) return jsonResponse({ ok: true, skipped: "fixflow-paused" });
     const raw = await env.QUEUE.get(body.key).catch(() => null);
     if (raw == null) return jsonResponse({ ok: true, skipped: "record-gone" });
     let record;
@@ -4029,6 +4092,10 @@ export async function handleRequest(request, env, fetchImpl = fetch, ctx = null)
   // 後台獨立化手動同步（Bearer）：cron 每 5 分鐘自動跑，這支給驗證用
   if (path === "/fixflow/sync" && request.method === "POST") {
     if (!isAuthorized(request, env)) return jsonResponse({ error: "unauthorized" }, 401);
+    if (await fixflowPaused(env)) {
+      const cases = await loadFixflowCases(env).catch(() => []);
+      return jsonResponse({ ok: true, paused: true, synced: 0, acked: 0, cases: cases.length });
+    }
     const result = await syncFixflowQueue(env, fetchImpl);
     const cases = await loadFixflowCases(env);
     return jsonResponse({ ok: true, ...result, cases: cases.length,
@@ -4076,20 +4143,23 @@ export async function handleRequest(request, env, fetchImpl = fetch, ctx = null)
       return jsonResponse({ error: "invalid json" }, 400);
     }
     const events = Array.isArray(payload.events) ? payload.events : [];
+    const ffPaused = await fixflowPaused(env);
     let accepted = 0;
     for (const event of events) {
       // 加好友歡迎：人性化開場＋選單引導（reply 不扣額度）
       if (event && event.type === "follow" && event.source && event.source.type === "user") {
         await sendReply(fetchImpl, env, event.replyToken,
-          SHOP_CONFIG.welcomeText,
-          fixflowQuickReply([]));
+          ffPaused
+            ? "你好，我是大拇哥管家 👋 直接打字交代就好，例如「明天早上8點提醒我出門」「查清單」。打「功能」看我能做什麼。"
+            : SHOP_CONFIG.welcomeText,
+          ffPaused ? true : fixflowQuickReply([]));
         accepted++;
         continue;
       }
       // 老闆自助綁定：傳「綁定老闆 6位數碼」（碼由交付端產生，10 分鐘一次有效）
       if (event && event.type === "message" && event.message && event.message.type === "text"
           && event.source && event.source.type === "user" && event.source.userId
-          && /^綁定老闆\s*\d{6}$/.test(String(event.message.text || "").trim())) {
+          && !ffPaused && /^綁定老闆\s*\d{6}$/.test(String(event.message.text || "").trim())) {
         const code = String(event.message.text).trim().slice(-6);
         const oldOwner = await env.QUEUE.get(FIXFLOW_OWNER_KEY).catch(() => null);
         if (await verifyOwnerBindCode(env, code)) {
@@ -4110,7 +4180,7 @@ export async function handleRequest(request, env, fetchImpl = fetch, ctx = null)
       // 影片/語音：引導傳照片或文字說明，不進管家佇列無聲消失
       if (event && event.type === "message" && event.message
           && ["video", "audio", "file"].includes(event.message.type)
-          && event.source && event.source.type === "user" && event.source.userId) {
+          && !ffPaused && event.source && event.source.type === "user" && event.source.userId) {
         await sendReply(fetchImpl, env, event.replyToken,
           `收到${event.message.type === "audio" ? "語音" : event.message.type === "video" ? "影片" : "檔案"}了，不過我這邊看不到內容 🙏 麻煩改傳照片，或直接打字描述${SHOP_CONFIG.productName}的狀況（例如「門卡住、感應不到」），我馬上幫你登記。`,
           fixflowQuickReply([]));
@@ -4119,7 +4189,7 @@ export async function handleRequest(request, env, fetchImpl = fetch, ctx = null)
       }
       // 位置訊息：併案補齊寫索引/completeAt/通知老闆；無案存 pending 開案附上
       if (event && event.type === "message" && event.message && event.message.type === "location"
-          && event.source && event.source.type === "user" && event.source.userId) {
+          && !ffPaused && event.source && event.source.type === "user" && event.source.userId) {
         const locUserId = event.source.userId;
         const [openRaw, lastRaw] = await Promise.all([
           env.QUEUE.get(`fixflow:open:${locUserId}`).catch(() => null),
@@ -4205,6 +4275,13 @@ export async function handleRequest(request, env, fetchImpl = fetch, ctx = null)
       if (event && event.type === "postback") {
         const parsed = parsePostback(event.postback && event.postback.data);
         if (!parsed) continue; // 非自家格式丟棄
+        if (ffPaused && parsed.action.startsWith("fixflow_")) {
+          // FF 暫停：舊卡片/選單按鈕不處理、不建案，引導回管家
+          await sendReply(fetchImpl, env, event.replyToken,
+            "這個功能目前暫停中 🙏 有事直接打字交代我，或打「功能」看我能做什麼。", true);
+          accepted++;
+          continue;
+        }
         const pbSource = event.source || {};
         if (parsed.action === "fixflow_troubleshoot") {
           // 簡易排除：回基礎判斷卡，不建案、不進佇列
@@ -4604,7 +4681,7 @@ export async function handleRequest(request, env, fetchImpl = fetch, ctx = null)
       // 先留著照片並引導描述狀況，開新案時自動附上。群組圖片不進這裡
       // （source 非 user），維持非 @ 丟棄規則。
       if (event && event.type === "message" && event.message && event.message.type === "image"
-          && event.source && event.source.type === "user" && event.source.userId) {
+          && !ffPaused && event.source && event.source.type === "user" && event.source.userId) {
         const imgUserId = event.source.userId;
         const openKey = `fixflow:open:${imgUserId}`;
         const lastKey = `fixflow:last:${imgUserId}`;
@@ -4761,7 +4838,7 @@ export async function handleRequest(request, env, fetchImpl = fetch, ctx = null)
           && shouldAccept(event)) {
         const cmdText = String(event.message.text || "");
         const modeMatch = cmdText.match(/老闆通知模式\s*(個人|群組|兩者|最省)/);
-        if (/綁定老闆群組/.test(cmdText) || /解綁老闆群組/.test(cmdText) || modeMatch) {
+        if (!ffPaused && (/綁定老闆群組/.test(cmdText) || /解綁老闆群組/.test(cmdText) || modeMatch)) {
           const ownerId = await env.QUEUE.get(FIXFLOW_OWNER_KEY).catch(() => null);
           const isOwner = Boolean(ownerId && event.source.userId === ownerId);
           const deny = async () => {
@@ -4807,9 +4884,30 @@ export async function handleRequest(request, env, fetchImpl = fetch, ctx = null)
           continue;
         }
       }
+      // 管家非文字訊息（FF 暫停時）：1:1 照片/位置/影片/語音/檔案/貼圖
+      // 進一般佇列不無聲消失，agent 看得到類型與位置文字再處理。
+      if (ffPaused && event && event.type === "message" && event.message
+          && event.message.type !== "text"
+          && event.source && event.source.type === "user" && event.source.userId) {
+        const label = { image: "照片", location: "位置", video: "影片",
+          audio: "語音", file: "檔案", sticker: "貼圖" }[event.message.type] || event.message.type;
+        const locText = event.message.type === "location"
+          ? `：${event.message.title || ""} ${event.message.address || ""}`.trimEnd() : "";
+        const record = { ...toQueueRecord({ ...event, message: { ...event.message, text: `【${label}】${locText}` } }),
+          type: "butler_media", mediaType: event.message.type,
+          latitude: event.message.latitude ?? null, longitude: event.message.longitude ?? null,
+          fileName: event.message.fileName || null };
+        await Promise.all([
+          env.QUEUE.put(queueKey(event), JSON.stringify(record), { expirationTtl: QUEUE_TTL_SECONDS }),
+          markPending(env),
+        ]);
+        accepted++;
+        await sendReply(fetchImpl, env, event.replyToken, `收到${label}了，我先記下來`, true);
+        continue;
+      }
       if (!shouldAccept(event)) continue; // 沒 @ 的群組訊息：丟棄、不儲存
       // 簡易排除打字也通：回基礎判斷卡，不併未結案件、不建案
-      if (event.message && isTroubleshootText(event.message.text)) {
+      if (!ffPaused && event.message && isTroubleshootText(event.message.text)) {
         const shopPhone = (await env.QUEUE.get(FIXFLOW_SHOP_PHONE_KEY).catch(() => null)) || SHOP_CONFIG.shop.phone || "";
         await sendTroubleshootReply(fetchImpl, env, event.replyToken, url.origin, shopPhone);
         accepted++;
@@ -4817,7 +4915,7 @@ export async function handleRequest(request, env, fetchImpl = fetch, ctx = null)
       }
       // FixFlow 示範版：只處理 1:1；維修關鍵字或未結案件的補充訊息走接單流程
       const src = event.source || {};
-      if (src.type === "user" && src.userId && !keywordReply(event.message.text)) {
+      if (!ffPaused && src.type === "user" && src.userId && !keywordReply(event.message.text)) {
         const text = event.message.text;
         const openKey = `fixflow:open:${src.userId}`;
         const text0 = text;
@@ -5299,13 +5397,16 @@ export async function handleRequest(request, env, fetchImpl = fetch, ctx = null)
         continue;
       }
       const key = queueKey(event);
-      await env.QUEUE.put(key, JSON.stringify(toQueueRecord(event)), {
-        expirationTtl: QUEUE_TTL_SECONDS,
-      });
+      // 佇列寫入與 pending 旗標平行（少一趟 KV 往返，poller 更早醒）
+      await Promise.all([
+        env.QUEUE.put(key, JSON.stringify(toQueueRecord(event)), {
+          expirationTtl: QUEUE_TTL_SECONDS,
+        }),
+        markPending(env),
+      ]);
       accepted++;
       // 秒回（reply 不扣額度）＋快速回覆按鈕；失敗不影響已存佇列
       await sendReply(fetchImpl, env, event.replyToken, ACK_TEXT, true);
-      await markPending(env);
     }
     if (!(ctx && typeof ctx.waitUntil === "function")) {
       await Promise.all(background);

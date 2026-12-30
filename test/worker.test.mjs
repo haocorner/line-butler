@@ -160,7 +160,7 @@ test("/push：需 Bearer，呼叫 LINE push API 並回傳結果", async () => {
 test("/health：免授權回 ok，不洩漏設定", async () => {
   const res = await handleRequest(new Request("https://w/health"), mockEnv(mockKV()));
   assert.equal(res.status, 200);
-  assert.deepEqual(await res.json(), { ok: true, fixflow: "module-finalfix-2026-12-28" });
+  assert.deepEqual(await res.json(), { ok: true, fixflow: "module-paused-butler-2026-12-30", fixflowPaused: false });
 });
 
 test("/queue：沒訊息時不呼叫 KV list（省免費額度）；ack 不撤旗標、旗標夠舊才撤", async () => {
@@ -1960,7 +1960,7 @@ test("模組化：老闆綁定碼、歡迎訊息、位置併案、狀態總覽�
   // 狀態總覽不含秘密
   const st = await (await handleRequest(new Request("https://w/fixflow/status", auth), env)).json();
   assert.equal(st.ownerBound, true);
-  assert.equal(st.module.version, "module-finalfix-2026-12-28");
+  assert.equal(st.module.version, "module-paused-butler-2026-12-30");
   assert.doesNotMatch(JSON.stringify(st), new RegExp(QUEUE_TOKEN));
   // 案件頁安全標頭
   kv.store.set("fixflow:casesToken", "tok123");
@@ -2889,4 +2889,100 @@ test("事故finalfix-18c 每日彙總部分失敗只補失敗目標；其他近�
   assert.equal(fixflowFullAddress(extractFixflowInfo("彰化縣彰化市中山路100號")),
     "彰化縣彰化市中山路100號");
   assert.equal(extractFixflowInfo("嗯嗯").contactName, "");
+});
+
+test("FF暫停：關鍵字不建案進管家佇列、follow回管家歡迎、照片進管家佇列、postback不處理", async () => {
+  const kv = mockKV(); const env = mockEnv(kv);
+  kv.store.set("fixflow:paused", "1");
+  kv.store.set("fixflow:owner", "Uowner");
+  // FF 關鍵字 -> 一般佇列，無 fixflow 紀錄/案件
+  let r = await postWebhook(env, [textEvent({ id: "p1", text: "自動門感應不到人，門不開，想預約維修" })]);
+  assert.equal(r.body.accepted, 1);
+  let recs = queueRecords(kv);
+  assert.equal(recs.length, 1);
+  assert.equal(recs[0].type, undefined);
+  assert.match(recs[0].text, /自動門/);
+  assert.equal([...kv.store.keys()].some((k) => k.startsWith("fixflow:case:")), false);
+  assert.equal(JSON.parse(r.calls[0].opts.body).messages[0].text, "收到，我先記下來");
+  // 綁定碼不處理（進佇列，老闆不變）
+  r = await postWebhook(env, [textEvent({ id: "p2", text: "綁定老闆 123456" })]);
+  assert.equal(kv.store.get("fixflow:owner"), "Uowner");
+  // follow -> 管家歡迎，非 FF 歡迎詞
+  r = await postWebhook(env, [{ type: "follow", timestamp: 1797660000000,
+    replyToken: "rt-f", source: { type: "user", userId: "U123" } }]);
+  const followText = JSON.parse(r.calls[0].opts.body).messages[0].text;
+  assert.match(followText, /大拇哥管家/);
+  assert.doesNotMatch(followText, /自動門|登記/);
+  // 照片 -> 管家佇列 butler_media，不附案
+  r = await postWebhook(env, [{ type: "message", timestamp: 1797660001000, replyToken: "rt-i",
+    source: { type: "user", userId: "U123" }, message: { id: "img1", type: "image" } }]);
+  recs = queueRecords(kv);
+  const media = recs.find((x) => x.type === "butler_media");
+  assert.ok(media); assert.equal(media.mediaType, "image");
+  assert.equal([...kv.store.keys()].some((k) => k.startsWith("fixflow:pending-photos")), false);
+  // FF postback -> 暫停提示，不進佇列
+  const before = queueRecords(kv).length;
+  r = await postWebhook(env, [{ type: "postback", timestamp: 1797660002000, replyToken: "rt-pb",
+    source: { type: "user", userId: "U123" },
+    postback: { data: "action=fixflow_troubleshoot" } }]);
+  assert.match(JSON.parse(r.calls[0].opts.body).messages[0].text, /暫停/);
+  assert.equal(queueRecords(kv).length, before);
+  // 管家關鍵字照常秒回
+  r = await postWebhook(env, [textEvent({ id: "p3", text: "功能" })]);
+  assert.match(JSON.parse(r.calls[0].opts.body).messages[0].text, /提醒/);
+  assert.doesNotMatch(JSON.parse(r.calls[0].opts.body).messages[0].text, /自動門登記/);
+});
+
+test("FF暫停：cron不推播不list、pause端點取消/重掛選單、resume後恢復建案", async () => {
+  const kv = mockKV(); const env = mockEnv(kv);
+  kv.store.set("fixflow:paused", "1");
+  kv.store.set("fixflow:owner", "Uowner");
+  kv.store.set("fixflow:richMenuId", "richmenu-test123");
+  kv.store.set("fixflow:case:FF-P-1", JSON.stringify({
+    leadId: "FF-P-1", status: "待處理", createdAt: Date.now() - 3600000,
+    completeAt: Date.now() - 3600000, info: { phone: "0912345678" }, missing: [],
+  }));
+  const calls = [];
+  const fetchImpl = async (url, opts) => { calls.push({ url, opts }); return new Response("{}", { status: 200 }); };
+  const listBefore = kv.listCalls;
+  const s = await handleScheduled(env, fetchImpl, Date.now(), { forceDaily: true });
+  assert.equal(s.paused, true);
+  assert.deepEqual(s.reminded, []);
+  assert.equal(s.dailySent, false);
+  assert.equal(calls.length, 0); // 不推播
+  assert.equal(kv.listCalls, listBefore); // 不 list KV（省額度）
+  // pause 端點：已暫停再 pause -> DELETE 預設選單，旗標在、id 保留
+  const auth = { Authorization: `Bearer ${QUEUE_TOKEN}`, "Content-Type": "application/json" };
+  let res = await handleRequest(new Request("https://w/fixflow/pause", {
+    method: "POST", headers: auth, body: JSON.stringify({ paused: true }) }), env, fetchImpl);
+  let body = await res.json();
+  assert.equal(body.paused, true);
+  assert.equal(body.richMenu.action, "unset-default");
+  assert.equal(body.richMenu.ok, true);
+  assert.ok(calls.some((c) => c.opts.method === "DELETE" && /user\/all\/richmenu$/.test(c.url)));
+  assert.equal(kv.store.get("fixflow:richMenuId"), "richmenu-test123");
+  // health/status 帶 paused
+  const health = await (await handleRequest(new Request("https://w/health"), env)).json();
+  assert.equal(health.fixflowPaused, true);
+  assert.equal(health.fixflow, "module-paused-butler-2026-12-30");
+  const st = await (await handleRequest(new Request("https://w/fixflow/status",
+    { headers: auth }), env)).json();
+  assert.equal(st.paused, true);
+  const bs = await (await handleRequest(new Request("https://w/butler/status",
+    { headers: auth }), env)).json();
+  assert.equal(bs.fixflowPaused, true);
+  // resume -> 重掛 stored 選單、旗標清、FF 關鍵字恢復建案
+  calls.length = 0;
+  res = await handleRequest(new Request("https://w/fixflow/pause", {
+    method: "POST", headers: auth, body: JSON.stringify({ paused: false }) }), env, fetchImpl);
+  body = await res.json();
+  assert.equal(body.paused, false);
+  assert.equal(body.richMenu.action, "set-default");
+  assert.ok(calls.some((c) => c.opts.method === "POST"
+    && c.url.endsWith("/user/all/richmenu/richmenu-test123")));
+  assert.equal(kv.store.has("fixflow:paused"), false);
+  const r = await postWebhook(env, [textEvent({ id: "r1", text: "自動門門卡住，想預約維修" })]);
+  const ff = queueRecords(kv).find((x) => x.type === "fixflow");
+  assert.ok(ff, "resume 後應恢復建案");
+  assert.match(ff.fixflow.leadId, /^FF-/);
 });
